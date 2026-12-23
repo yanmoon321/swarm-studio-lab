@@ -1,0 +1,274 @@
+/* Geometry depends on the world container, including when the pane resizes
+   in the middle of a walk. CSS falls back to each permanent seat. */
+.room .actor {
+  transform: translate(var(--x, var(--homeX)), var(--y, var(--homeY)));
+  z-index: var(--z, var(--homeZ));
+}
+.actor .sprite {
+  background-position: var(--frame, 0%) var(--facing, var(--dir));
+}
+.actor[data-walk='yes'] {
+  will-change: transform;
+}
+.actor .nameplate {
+  border-bottom-color: var(--accent-seat, #f4c580);
+  border-bottom-width: 0.28cqw;
+  max-width: 18.5cqw;
+}
+.actor .nameplate i {
+  min-width: 1.35em;
+  padding-inline: 0.18em;
+  border-radius: 0.26em;
+  color: #442218;
+  background: var(--accent-seat);
+  font:
+    700 0.85em/1.35 'Segoe UI',
+    sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.actor .nameplate b {
+  min-width: 0;
+}
+.actor .nameplate span {
+  flex-shrink: 0;
+  max-width: 52%;
+}
+.actor .bot:focus-visible {
+  outline: 0.42cqw solid #fffbd4;
+  box-shadow: 0 0 0 0.82cqw #a6460c;
+}
+.actor .shadow {
+  box-shadow: inset 0 -0.24cqw var(--accent-seat, transparent);
+}
+.actor .bot[aria-pressed='true'] .shadow {
+  box-shadow: 0 0 1.5cqw 0.35cqw #ffab21;
+}
+.actor[data-relation='0'] {
+  opacity: 0.83;
+  filter: saturate(0.6);
+}
+.actor[data-relation='0']:is(:hover, :focus-within) {
+  opacity: 1;
+  filter: none;
+}
+.actor[data-relation='1'] .shadow {
+  outline: 0.3cqw solid #fff1ac;
+}
+.actor[data-relation='2'] .shadow {
+  outline: 0.3cqw solid #acffdf;
+}
+.actor[data-relation='3'] .shadow {
+  outline: 0.3cqw solid #fff2c9;
+  box-shadow: 0 0 0.75cqw 0.27cqw #54ca9c;
+}
+.actor:is([data-action='讨论'], [data-action='提问'], [data-action='请求']) .sign {
+  background: #316b99;
+}
+.actor .sign {
+  font-size: min(2.2cqw, 2.9cqh);
+  min-width: min(3.6cqw, 4.4cqh);
+  top: 20%;
+  left: 82%;
+}
+.actor[data-side='right'] .sign {
+  left: 18%;
+}
+.actor:is([data-action='讨论'], [data-action='发信']) .sign {
+  letter-spacing: 0.065em;
+}
+.actor[data-action='交接'] .handoff {
+  color: #ffa82c;
+}
+.actor[data-action='提问'] .handoff {
+  color: #4faaf7;
+}
+.actor[data-action='请求'] .handoff {
+  color: #5b9aff;
+}
+.actor[data-mode='paused'] .sprite {
+  filter: saturate(0.55);
+}
+.actor .activity-glyph {
+  position: absolute;
+  width: 39%;
+  left: 48%;
+  bottom: 14%;
+  filter: drop-shadow(0 0.22cqw #56241170);
+  pointer-events: none;
+}
+.actor[data-side='right'] .activity-glyph {
+  left: 13%;
+}
+.actor[data-action]:not([data-action='']) .activity-glyph {
+  visibility: hidden;
+}
+.actor[data-action]:is(
+    [data-mode='approval'],
+    [data-mode='blocked'],
+    [data-mode='paused'],
+    [data-mode='error']
+  )
+  .activity-glyph {
+  visibility: visible;
+}
+.actor[data-action]:is(
+    [data-mode='approval'],
+    [data-mode='blocked'],
+    [data-mode='paused'],
+    [data-mode='error']
+  )
+  .sign {
+  visibility: hidden;
+}
+.actor:is(
+    [data-mode='waiting'],
+    [data-mode='approval'],
+    [data-mode='blocked'],
+    [data-mode='error'],
+    [data-mode='paused'],
+    [data-mode='done']
+  )
+  .activity-glyph {
+  width: 29%;
+  bottom: 71%;
+  left: 70%;
+  background: #76452a;
+  border: 0.19cqw solid #fff4c3;
+  border-radius: 23%;
+  padding: 1%;
+}
+.actor[data-side='right']:is(
+    [data-mode='waiting'],
+    [data-mode='approval'],
+    [data-mode='blocked'],
+    [data-mode='error'],
+    [data-mode='paused'],
+    [data-mode='done']
+  )
+  .activity-glyph {
+  left: 1%;
+}
+.actor[data-mode='done'] .activity-glyph {
+  background: #257755;
+}
+.actor:is([data-mode='error'], [data-mode='blocked']) .activity-glyph {
+  background: #c54421;
+}
+.actor[data-mode='approval'] .activity-glyph {
+  background: #97430a;
+}
+.actor[data-mode='waiting'] .activity-glyph {
+  background: #385079;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .actor[data-mode='write']:not([data-walk='yes']) .sprite {
+    animation: type-nod 0.62s steps(2) var(--delay) infinite;
+  }
+  .actor[data-mode='review']:not([data-walk='yes']) .sprite {
+    animation: examine 2s steps(5) var(--delay) infinite;
+  }
+  .actor:is([data-mode='paused'], [data-mode='done']):not([data-walk='yes']) .sprite {
+    animation: none;
+  }
+  .actor .key-left,
+  .actor .key-right {
+    animation: press-key 0.42s steps(2) infinite;
+  }
+  .actor .key-right {
+    animation-delay: -0.21s;
+  }
+  .actor .lens {
+    animation: examine 2s steps(5) infinite;
+  }
+  .actor .bubbles {
+    animation: bubble-up 1.3s steps(6) infinite;
+  }
+  .actor .cursor {
+    animation: blink-cursor 1s steps(1) infinite;
+  }
+  .actor .page {
+    transform-origin: 50% 50%;
+    animation: turn-page 2.3s steps(6) infinite;
+  }
+  .actor[data-mode='approval'] .activity-glyph {
+    animation: attention 1.6s ease-in-out infinite;
+  }
+  .room .actor {
+    transition: opacity 0.16s ease-out;
+  }
+}
+@keyframes type-nod {
+  50% {
+    translate: 0 1.6%;
+  }
+}
+@keyframes press-key {
+  50% {
+    transform: translateY(-9%);
+  }
+}
+@keyframes examine {
+  0%,
+  100% {
+    transform: translate(1%, 0);
+  }
+  50% {
+    transform: translate(-9%, 5%);
+  }
+}
+@keyframes bubble-up {
+  from {
+    transform: translateY(15%);
+    opacity: 0.8;
+  }
+  to {
+    transform: translateY(-33%);
+    opacity: 0;
+  }
+}
+@keyframes blink-cursor {
+  50% {
+    opacity: 0;
+  }
+}
+@keyframes turn-page {
+  0%,
+  40% {
+    transform: scaleX(1);
+  }
+  75%,
+  100% {
+    transform: scaleX(-1);
+  }
+}
+@keyframes attention {
+  50% {
+    translate: 0 -8%;
+  }
+}
+@container (width < 610px) {
+  .actor .nameplate {
+    max-width: 18.7cqw;
+    font-size: clamp(8px, 1.8cqw, 12px);
+  }
+}
+@container (width < 500px) {
+  .actor .nameplate {
+    font-size: clamp(9px, 2.4cqw, 11px);
+  }
+}
+@container (aspect-ratio > 17/10) {
+  .actor .nameplate {
+    font-size: min(1.45cqw, 2.6cqh);
+  }
+}
+
+@container (width < 500px) or (height < 540px) {
+  .floor .zoom {
+    top: 8px;
+    bottom: auto;
+    right: 8px;
+    translate: none;
+  }
+}

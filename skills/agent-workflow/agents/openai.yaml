@@ -1,0 +1,3 @@
+interface:
+  display_name: "Agent Workflow"
+  short_description: "按角色派发本机开发任务，核验报告并在新会话接手未完成的工作"

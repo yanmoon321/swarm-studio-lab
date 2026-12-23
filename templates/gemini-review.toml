@@ -1,0 +1,5 @@
+# Headless exit_plan_mode can transition into automatic implementation.
+[[rule]]
+toolName = "exit_plan_mode"
+decision = "deny"
+priority = 900

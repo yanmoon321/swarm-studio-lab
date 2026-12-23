@@ -1,0 +1,434 @@
+[
+ {
+  "run": "demo",
+  "seq": 1,
+  "time": "2026-05-08T06:21:00.000Z",
+  "type": "start",
+  "id": "demo",
+  "project": "atlas",
+  "workspace": "sample",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 2,
+  "time": "2026-05-08T06:21:00.000Z",
+  "type": "post",
+  "from": "user",
+  "to": [],
+  "message": "订单中心 · 异步导出"
+ },
+ {
+  "run": "demo",
+  "seq": 3,
+  "time": "2026-05-08T06:21:01.000Z",
+  "type": "active",
+  "id": 0,
+  "name": "coordinator",
+  "provider": "codex",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 4,
+  "time": "2026-05-08T06:21:15.000Z",
+  "type": "idle",
+  "name": "coordinator",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 5,
+  "time": "2026-05-08T06:21:16.000Z",
+  "type": "receipt",
+  "name": "frontend",
+  "provider": "claude",
+  "id": "sample-0",
+  "files": [
+   "ExportPanel.tsx"
+  ]
+ },
+ {
+  "run": "demo",
+  "seq": 6,
+  "time": "2026-05-08T06:21:19.000Z",
+  "type": "post",
+  "from": "coordinator",
+  "to": [
+   "frontend"
+  ],
+  "message": "实现导出面板和下载状态。"
+ },
+ {
+  "run": "demo",
+  "seq": 7,
+  "time": "2026-05-08T06:21:23.000Z",
+  "type": "active",
+  "id": 1,
+  "name": "frontend",
+  "provider": "claude",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 8,
+  "time": "2026-05-08T06:21:17.000Z",
+  "type": "receipt",
+  "name": "backend",
+  "provider": "agy",
+  "id": "sample-1",
+  "files": [
+   "exports.ts"
+  ]
+ },
+ {
+  "run": "demo",
+  "seq": 9,
+  "time": "2026-05-08T06:21:20.000Z",
+  "type": "post",
+  "from": "coordinator",
+  "to": [
+   "backend"
+  ],
+  "message": "实现异步导出接口，和前端对齐字段。"
+ },
+ {
+  "run": "demo",
+  "seq": 10,
+  "time": "2026-05-08T06:21:24.000Z",
+  "type": "active",
+  "id": 2,
+  "name": "backend",
+  "provider": "agy",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 11,
+  "time": "2026-05-08T06:21:18.000Z",
+  "type": "receipt",
+  "name": "tests",
+  "provider": "gemini",
+  "id": "sample-2",
+  "files": [
+   "export.spec.ts"
+  ]
+ },
+ {
+  "run": "demo",
+  "seq": 12,
+  "time": "2026-05-08T06:21:21.000Z",
+  "type": "post",
+  "from": "coordinator",
+  "to": [
+   "tests"
+  ],
+  "message": "覆盖超时、失败和重试场景。"
+ },
+ {
+  "run": "demo",
+  "seq": 13,
+  "time": "2026-05-08T06:21:25.000Z",
+  "type": "active",
+  "id": 3,
+  "name": "tests",
+  "provider": "gemini",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 14,
+  "time": "2026-05-08T06:21:34.000Z",
+  "type": "post",
+  "from": "backend",
+  "to": [
+   "frontend"
+  ],
+  "message": "提交到 `POST /exports`，响应里用 `jobId` 查询进度。"
+ },
+ {
+  "run": "demo",
+  "seq": 15,
+  "time": "2026-05-08T06:21:48.000Z",
+  "type": "post",
+  "from": "frontend",
+  "to": [
+   "backend"
+  ],
+  "message": "收到。下载链接过期时，能复用原任务吗？"
+ },
+ {
+  "run": "demo",
+  "seq": 16,
+  "time": "2026-05-08T06:22:03.000Z",
+  "type": "post",
+  "from": "backend",
+  "to": [
+   "tests"
+  ],
+  "message": "链接有效期 15 分钟，过期返回 `410`，不重新生成文件。"
+ },
+ {
+  "run": "demo",
+  "seq": 17,
+  "time": "2026-05-08T06:22:19.000Z",
+  "type": "post",
+  "from": "tests",
+  "to": [
+   "frontend"
+  ],
+  "message": "我会覆盖链接过期的情况，保留一个重新获取的入口。"
+ },
+ {
+  "run": "demo",
+  "seq": 18,
+  "time": "2026-05-08T06:22:32.000Z",
+  "type": "post",
+  "from": "frontend",
+  "to": [],
+  "message": "导出面板已接入，切换页面后也能继续跟踪进度。"
+ },
+ {
+  "run": "demo",
+  "seq": 19,
+  "time": "2026-05-08T06:22:33.000Z",
+  "type": "idle",
+  "name": "frontend",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 20,
+  "time": "2026-05-08T06:22:45.000Z",
+  "type": "post",
+  "from": "backend",
+  "to": [],
+  "message": "接口和签名刷新已完成。"
+ },
+ {
+  "run": "demo",
+  "seq": 21,
+  "time": "2026-05-08T06:22:46.000Z",
+  "type": "idle",
+  "name": "backend",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 22,
+  "time": "2026-05-08T06:22:56.000Z",
+  "type": "post",
+  "from": "tests",
+  "to": [],
+  "message": "基础用例 12 项通过。"
+ },
+ {
+  "run": "demo",
+  "seq": 23,
+  "time": "2026-05-08T06:22:57.000Z",
+  "type": "idle",
+  "name": "tests",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 24,
+  "time": "2026-05-08T06:22:58.000Z",
+  "type": "active",
+  "id": 4,
+  "name": "verifier",
+  "provider": "codex",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 25,
+  "time": "2026-05-08T06:23:17.000Z",
+  "type": "post",
+  "from": "verifier",
+  "to": [
+   "frontend"
+  ],
+  "message": "连续点击导出会创建重复任务，提交后需要锁定按钮。"
+ },
+ {
+  "run": "demo",
+  "seq": 26,
+  "time": "2026-05-08T06:23:18.000Z",
+  "type": "idle",
+  "name": "verifier",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 27,
+  "time": "2026-05-08T06:23:19.000Z",
+  "type": "active",
+  "id": 5,
+  "name": "frontend",
+  "provider": "claude",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 28,
+  "time": "2026-05-08T06:23:25.000Z",
+  "type": "post",
+  "from": "frontend",
+  "to": [
+   "backend"
+  ],
+  "message": "我会在请求期间禁用按钮。网络重试时服务端能去重吗？"
+ },
+ {
+  "run": "demo",
+  "seq": 29,
+  "time": "2026-05-08T06:23:26.000Z",
+  "type": "active",
+  "id": 6,
+  "name": "backend",
+  "provider": "agy",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 30,
+  "time": "2026-05-08T06:23:34.000Z",
+  "type": "post",
+  "from": "backend",
+  "to": [
+   "frontend"
+  ],
+  "message": "可以，重试时复用首次请求的 `Idempotency-Key`。"
+ },
+ {
+  "run": "demo",
+  "seq": 31,
+  "time": "2026-05-08T06:23:45.000Z",
+  "type": "post",
+  "from": "frontend",
+  "to": [
+   "tests"
+  ],
+  "message": "已加提交锁，帮我补一条双击用例。"
+ },
+ {
+  "run": "demo",
+  "seq": 32,
+  "time": "2026-05-08T06:23:46.000Z",
+  "type": "active",
+  "id": 7,
+  "name": "tests",
+  "provider": "gemini",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 33,
+  "time": "2026-05-08T06:24:00.000Z",
+  "type": "post",
+  "from": "tests",
+  "to": [
+   "backend"
+  ],
+  "message": "正在模拟慢网络，预期只生成一个导出任务。"
+ },
+ {
+  "run": "demo",
+  "seq": 34,
+  "time": "2026-05-08T06:24:18.000Z",
+  "type": "post",
+  "from": "backend",
+  "to": [
+   "tests"
+  ],
+  "message": "确认，重复请求会返回相同的 `jobId`。"
+ },
+ {
+  "run": "demo",
+  "seq": 35,
+  "time": "2026-05-08T06:24:23.000Z",
+  "type": "idle",
+  "name": "backend",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 36,
+  "time": "2026-05-08T06:24:29.000Z",
+  "type": "post",
+  "from": "frontend",
+  "to": [],
+  "message": "提交锁与失败重试已完成。"
+ },
+ {
+  "run": "demo",
+  "seq": 37,
+  "time": "2026-05-08T06:24:30.000Z",
+  "type": "idle",
+  "name": "frontend",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 38,
+  "time": "2026-05-08T06:24:38.000Z",
+  "type": "post",
+  "from": "tests",
+  "to": [],
+  "message": "新增用例通过，双击只触发一次提交。"
+ },
+ {
+  "run": "demo",
+  "seq": 39,
+  "time": "2026-05-08T06:24:39.000Z",
+  "type": "idle",
+  "name": "tests",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 40,
+  "time": "2026-05-08T06:24:42.000Z",
+  "type": "active",
+  "id": 8,
+  "name": "verifier",
+  "provider": "codex",
+  "model": null,
+  "effort": null
+ },
+ {
+  "run": "demo",
+  "seq": 41,
+  "time": "2026-05-08T06:25:09.000Z",
+  "type": "post",
+  "from": "verifier",
+  "to": [],
+  "message": "13 项集成测试通过，导出、重试、下载和链接过期均已验证。"
+ },
+ {
+  "run": "demo",
+  "seq": 42,
+  "time": "2026-05-08T06:25:10.000Z",
+  "type": "idle",
+  "name": "verifier",
+  "blocked": false
+ },
+ {
+  "run": "demo",
+  "seq": 43,
+  "time": "2026-05-08T06:25:11.000Z",
+  "type": "done",
+  "turns": 9,
+  "status": "done"
+ }
+]

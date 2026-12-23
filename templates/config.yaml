@@ -1,0 +1,81 @@
+# yaml-language-server: $schema=./config.schema.json
+# 修改长期分工只需调整 roles。留空的模型与推理档位由本机 CLI 决定。
+version: 1
+
+defaults:
+  platform: auto          # 优先用主会话平台的本机 CLI，不可用时自动查找其他平台
+  fallback: null          # 默认关闭备用。需要时填备用平台 ID
+  capacityRetries: 2      # 容量繁忙时的重试次数
+  timeoutMinutes: null    # 默认不限时。仅在需要限制单次执行时填写分钟数
+
+# platform 为 null 时跟随默认执行平台。fallback 留空继承默认，null 单独关闭。
+# 角色的详细指令可以写在 roles/角色名.md。
+roles:
+  research:
+    description: 只读调研与定位
+    readOnly: true
+    platform: null
+    model: ""
+    effort: ""
+    fallback: ""
+
+  build:
+    description: 实现与自测
+    readOnly: false
+    platform: null
+    model: ""
+    effort: ""
+    fallback: ""
+
+  review:
+    description: 独立审查与复验
+    readOnly: true
+    platform: null
+    model: ""
+    effort: ""
+    fallback: ""
+
+  final:
+    description: 按验收项终检
+    readOnly: true
+    platform: null
+    model: ""
+    effort: ""
+    fallback: ""
+
+# 仅用于可选执行平台参数。无需在此登记已安装的 CLI。
+providers: {}
+
+documents:
+  handoff: auto           # 自动按时间分档，指定 .md 文件时使用固定位置
+  # handoffDir: docs/workflow/handoff
+  guide: docs/GUIDE.md
+  noteBudgetKiB: 20
+
+# maxCriteria 与 maxFiles 是复评阈值，不限制最终交付数量。
+# 任务书默认达到 8 个验收编号或 10 个范围条目只提醒。显式数值要求说明，null 关闭。直做复评仍按阈值执行。
+guards:
+  # maxCriteria: 8
+  # maxFiles: 10
+  requireModel: false
+
+# 仅在主动安装 Git 钩子后调用，命令用参数数组表示。
+checks:
+  pre-commit: []
+  pre-merge-commit: []
+  pre-push: []
+  post-merge: []
+
+preferences:
+  coordinator: ""
+  nativeModel: ""         # 仅用于原生子代理的可选检查
+  handoffReminder: false
+  base: ""
+  checkUpstream: false
+  strictEvidence: false
+  crossReview: []
+  independentReview: []
+  rethinkAfter: null
+  stallMinutes: null
+  confirmTools: []
+  excludeDelivery: []

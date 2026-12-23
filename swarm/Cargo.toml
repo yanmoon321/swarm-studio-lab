@@ -1,0 +1,18 @@
+[package]
+name = "agent-workflow-swarm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+tokio = {version="1", features=["rt-multi-thread","macros","net","sync","time"]}
+async-stream = "0.3"
+tower-http = {version="0.6", features=["fs","set-header"]}
+uuid = {version="1",features=["v4"]}
+chrono = {version="0.4", default-features=false,features=["clock"]}
+fs2 = "0.4"
+ts-rs = {version="11", features=["serde-compat"]}
