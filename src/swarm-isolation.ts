@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
+import { project, type Projection } from './swarm-projection.js'
 import { checkout } from './swarm-checkout.js'
 import { publish } from './swarm-publish.js'
 import { covers } from './ownership.js'
@@ -121,7 +122,7 @@ function reviewStamp(root: string) {
   return hash.digest('hex')
 }
 
-export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string) {
+export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string, projection?: Projection) {
   if (!writers.size) throw Error('缺少开发成员')
   if (
     [
@@ -174,7 +175,11 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     if (treeId(file(state, 'private')) !== stamp) throw Error('独立目录已被替换')
     fs.rmSync(base, { recursive: true, force: false, maxRetries: 4, retryDelay: 100 })
   }
-  const seed = file(base, 'initial')
+  // Only restricted authors can operate without a Git checkout. In that
+  // case the untouched full seed becomes C1, without another tree copy.
+  const seed = file(base, projection ? 'candidate-1' : 'initial')
+  let scan: ReturnType<typeof project> | undefined
+  let unmerged: string | undefined
   let baseline: Map<string, string>
   try {
     branch = current()
@@ -185,7 +190,12 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
       const dest = file(base, 'worker-' + locations.size)
       locations.set(name, dest)
     }
-    duplicate(seed, [...locations.values()])
+    if (projection) {
+      if ([...writers.values()].some(job => !job.owns?.length || job.directories?.length ||
+          job.owns.some(p => !projection.files.includes(p)))) throw Error('作者文件不在投影范围')
+      scan = project(seed, [...locations.values()], projection, digest, treeId)
+      unmerged = reviewStamp(seed)
+    } else duplicate(seed, [...locations.values()])
     current(branch)
   } catch (e) {
     clear()
@@ -196,8 +206,8 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     if (turn || prepared) throw Error('预备验收工作区仅可在首轮准备一次')
     current(branch)
     const dest = file(base, 'candidate-1')
-    duplicate(seed, [dest])
-    prepared = reviewStamp(dest)
+    if (!scan) duplicate(seed, [dest])
+    prepared = unmerged ?? reviewStamp(dest)
     return dest
   }
 
@@ -210,16 +220,23 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     save(file(state, 'candidate.json'), JSON.stringify({ batch, assemblingTurn: ++turn, assembling: true }))
     current(branch)
     const dest = file(base, 'candidate-' + turn)
-    const preview = turn === 1 ? prepared : undefined
+    const preview = turn === 1 ? prepared ?? unmerged : undefined
     prepared = undefined
-    const roots = [seed, ...locations.values()]
+    unmerged = undefined
+    if (scan && turn > 1) {
+      // Keep the failed candidate intact. Reconstruct from the same pinned
+      // original, never from a previous turn's (possibly reverted) writes.
+      checkout(r.root, dest)
+      current(branch)
+    }
+    const roots = scan ? [dest] : [seed, ...locations.values()]
     function checkPreview() {
       if (treeId(file(state, 'private')) !== stamp || reviewStamp(dest) !== preview)
         throw Error('预备验收工作区已变化')
     }
     if (preview) {
       checkPreview()
-      roots.push(dest)
+      if (!scan) roots.push(dest)
     }
     const scans = await Promise.allSettled(roots.map((root) => inspect(root, head)))
     const [originals, ...members] = scans.map((scan) => {
@@ -230,8 +247,9 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     if (preview) {
       // A change while Git was scanning must not become the submitted state.
       checkPreview()
-      if (delta(baseline, members.pop()!).length) throw Error('预备验收工作区与基线不符')
-    } else duplicate(seed, [dest])
+      if (!scan && delta(baseline, members.pop()!).length) throw Error('预备验收工作区与基线不符')
+    } else if (!scan) duplicate(seed, [dest])
+    if (scan) for (const src of locations.values()) members.push(scan(src, baseline))
     targets.clear()
     owners.clear()
     if (allocation() !== assigned) throw Error('开发分工已变化')

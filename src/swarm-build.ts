@@ -56,6 +56,7 @@ export function development(
   builds: string[],
   flags: (name: string, index: number) => string[],
   generated = false,
+  projection?: Parameters<typeof isolate>[4],
 ) {
   if (!c.roles.build || c.roles.build.readOnly) throw Error('项目没有可写的 build 角色')
   const planned = taskBaselines(r)
@@ -141,7 +142,7 @@ export function development(
         writers.set(name, job)
       }
     })
-    area = isolate(r, batch, writers, before!.full)
+    area = isolate(r, batch, writers, before!.full, projection)
     return [...writers].map(([name, job]) => ({
       name,
       id: job.id,

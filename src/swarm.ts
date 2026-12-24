@@ -1093,7 +1093,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           }
           comet?.protect(event.workers.flatMap(w => w.files ?? []))
           const briefs = assignments(r, id, goal, event.workers)
-          builds = development(r, settings, id, briefs, (name, i) => routes.flags(name, position(name, i)), true)
+          const projection = writers > 1 && isolated === 'all' && planFiles && context
+            ? { files: planFiles.files, document: context.name } : undefined
+          builds = development(r, settings, id, briefs, (name, i) => routes.flags(name, position(name, i)), true, projection)
         }
         canPrepare = !!overlap &&
           (writers > 1 || team.mode !== 'open') &&
