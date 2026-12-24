@@ -14,7 +14,7 @@ async function main() {
     console.log(
       'comet-guide [主题] | memory / knowledge <官方子命令> | comet <官方命令及参数>\n' +
         'studio （启动实验面板）\n' +
-        'delegate <目标> [--write] [--context-file 需求.md] [--reuse-session] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] （主会话自动委派）\n' +
+        'delegate <目标> [--write] [--context-file 需求.md] [--reuse-session] [--metrics] [--sandbox-checks] [--comet 变更名 --session 真实会话 [--review independent|current-session]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] （主会话自动委派）\n' +
         'swarm <目标> [--worker 名称=职责] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--build [成员名=]任务书 ...] | swarm board <ID>\n' +
         'agent-workflow init [--host ID] [--preset multi-role] [--config <YAML|JSON>] [--full] [--git-hooks] [--codex-hooks] [--comet [-- <comet init 参数>]] | update | uninstall | doctor | ensure [--host ID] [--json]\n' +
         'config show [--host ID] [--json] [--models [ID]] | set <键> <值> | unset <键> | role <名> <职责> [--readonly] | platform [名称] <JSON>\nhandoff [极短主题] | template ' +

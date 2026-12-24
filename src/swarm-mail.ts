@@ -13,8 +13,11 @@ export const intents = ['info', 'question', 'handoff', 'reply', 'request', 'retu
 // Shell-capable CLIs can use the same turn-scoped MCP endpoint without
 // registering a server in user settings or putting its key in a prompt.
 export async function memberMail(action: string, args: string[]): Promise<void> {
-  const url = process.env.AGENT_WORKFLOW_SWARM_URL
-  if (!workerId() || !url || !/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]{36}$/.test(url))
+  const assertion = action === 'swarm-assert'
+  const url = assertion ? process.env.AGENT_WORKFLOW_ASSERT_URL : process.env.AGENT_WORKFLOW_SWARM_URL
+  if (!workerId() || !url || !(assertion
+    ? process.env.AGENT_WORKFLOW_SWARM_MEMBER === 'verifier' && /^http:\/\/127\.0\.0\.1:\d+\/candidate\/[a-f0-9-]{36}$/.test(url)
+    : /^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9-]{36}$/.test(url)))
     throw Error('仅活动的 Swarm 工作成员可以收发消息')
   const post = action === 'swarm-post'
   // The message itself can be "--read-peers". Validate the entire suffix
@@ -42,7 +45,7 @@ export async function memberMail(action: string, args: string[]): Promise<void> 
   const waitForUser = !post && args.includes('--wait')
   const full = !post && args.includes('--all')
   const peers = !post && args[0] === '--peers'
-  if (post ? args.length < 2 || args.length > 4
+  if (assertion ? args.length !== 1 || !args[0] : post ? args.length < 2 || args.length > 4
     : peers ? args.length !== 2 || !args[1] || args[1].startsWith('--')
     : args.length !== Number(waitForUser) + Number(full))
     throw Error('swarm-read [--wait] [--all] 或 swarm-read --peers 成员名,成员名 或 swarm-post 成员名,成员名 "消息" [意图 [回复序号]] [--read-peers 成员名,成员名]')
@@ -54,8 +57,8 @@ export async function memberMail(action: string, args: string[]): Promise<void> 
       id: 1,
       method: 'tools/call',
       params: {
-        name: post ? 'swarm_post' : 'swarm_read',
-        arguments: post
+        name: assertion ? 'swarm_assert' : post ? 'swarm_post' : 'swarm_read',
+        arguments: assertion ? { json:args[0].startsWith('uri:') ? decodeURIComponent(args[0].slice(4)) : args[0] } : post
           ? {
               to: args[0] ? args[0].split(',') : [],
               message: args[1],
@@ -66,7 +69,7 @@ export async function memberMail(action: string, args: string[]): Promise<void> 
       },
     }),
     redirect: 'error',
-    signal: AbortSignal.timeout(waitForUser ? 35000 : 5000),
+    signal: AbortSignal.timeout(assertion ? 70000 : waitForUser ? 35000 : 5000),
   })
   if (!response.ok) throw Error('本轮消息通道已关闭')
   const { result } = (await response.json()) as {
@@ -99,7 +102,12 @@ export async function mailbox<T extends Post>(
   const addressed = (p: Post, name: string) =>
     p.from === 'user' && (delivered(p, name) || p.to.includes('coordinator'))
   const members = new Set<string>()
-  const candidates = new Map<string, (signal: AbortSignal) => Promise<string>>()
+  type Channel = {
+    read?: (signal: AbortSignal) => Promise<string>
+    submit?: (json:string, signal:AbortSignal) => Promise<string>
+    outstanding: number
+  }
+  const candidates = new Map<string, Channel>()
   const proofs = new Map<string, ReturnType<typeof proofChannel>>()
   const http = createServer(async (req, res) => {
     const key = req.url ?? ''
@@ -118,15 +126,29 @@ export async function mailbox<T extends Post>(
     })
     const result = (text: string) => ({ content: [{ type: 'text' as const, text }] })
     if (candidate) {
-      server.registerTool('swarm_candidate', {
+      const read = candidate.read, submit = candidate.submit
+      if (read) server.registerTool('swarm_candidate', {
         description: '等候本轮合并，返回已核对的候选、增量消息和必验清单。',
         inputSchema: {}, annotations: { readOnlyHint: true },
       }, async (_args, { signal }) => {
         const disconnect = new AbortController()
         res.once('close', () => disconnect.abort())
-        const packet = await candidate(AbortSignal.any([signal, disconnect.signal]))
+        const packet = await read(AbortSignal.any([signal, disconnect.signal]))
         if (!candidates.has(key)) throw Error('本轮已结束')
         return result(packet)
+      })
+      if (submit) server.registerTool('swarm_assert', {
+        description: '在合并候选的独立只读无网沙箱实测 JSON 反例。只传序列化的用例或用例数组。',
+        inputSchema: { json:z.string().min(1).max(32768) }, annotations: { readOnlyHint:true },
+      }, async ({json}, {signal}) => {
+        if (!candidates.has(key)) throw Error('本轮已结束')
+        const disconnect = new AbortController()
+        res.once('close', () => disconnect.abort())
+        candidate.outstanding++
+        const text = await submit(json,AbortSignal.any([signal,disconnect.signal]))
+        if (!candidates.has(key)) throw Error('本轮已结束')
+        res.once('finish', () => { if (res.statusCode === 200) candidate.outstanding-- })
+        return result(text)
       })
     } else if (turn) {
       server.registerTool(
@@ -261,17 +283,23 @@ export async function mailbox<T extends Post>(
   const address = '127.0.0.1:' + addr.port
   return {
     members,
-    openCandidate(read: (signal: AbortSignal) => Promise<string>, timeout: number) {
+    openCandidate(read: Channel['read'], timeout: number, submit?: Channel['submit']) {
+      if (!read && !submit) throw Error('缺少验收通道')
       const key = '/candidate/' + randomUUID()
-      candidates.set(key, read)
+      const channel = {read,submit,outstanding:0}
+      candidates.set(key, channel)
       return {
         url: 'http://' + address + key,
         args: [
           '-c', 'mcp_servers.aw_swarm.url="http://' + address + key + '"',
           '-c', 'mcp_servers.aw_swarm.required=true',
           '-c', 'mcp_servers.aw_swarm.tool_timeout_sec=' + timeout,
-          '-c', 'mcp_servers.aw_swarm.tools.swarm_candidate.approval_mode="approve"',
+          ...(read ? ['-c', 'mcp_servers.aw_swarm.tools.swarm_candidate.approval_mode="approve"'] : []),
+          ...(submit ? ['-c', 'mcp_servers.aw_swarm.tools.swarm_assert.approval_mode="approve"'] : []),
         ],
+        assertDelivered() {
+          if (channel.outstanding) throw Error('独立断言请求未完整返回')
+        },
         close() { candidates.delete(key) },
       }
     },

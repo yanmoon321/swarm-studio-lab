@@ -7,6 +7,7 @@ import { swarm } from './swarm.js'
 import { collaborationEvidence, sharedRules } from './swarm-review.js'
 import { restoreCases } from './swarm-replay.js'
 import { restoreContext } from './swarm-context.js'
+import { restoreSandbox, sandboxPolicy } from './swarm-sandbox.js'
 import { reviewTurn } from './swarm-isolation.js'
 import type { Entry } from '../web/protocol.js'
 
@@ -102,6 +103,11 @@ while (true) {
   source = await history(parent.value, path.basename(r.state))
 }
 const rules = source.flatMap((e) => (e.type === 'post' && sharedRules(e)) || [])
+// Only the original host's private policy can enable automatic execution.
+// User notes, model outputs and replay data never select a command runner.
+const recorded = source.some(e => e.type === 'work' && e.name === 'coordinator' &&
+  e.kind === 'read' && e.detail === sandboxPolicy)
+if (restoreSandbox(path.join(r.state,'swarm',sourceId), recorded)) args.push('--sandbox-checks')
 const commonJS = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) => p.endsWith('.cjs')) ? [e.files] : [])
 // A targeted revision still needs the original cross-module probe on retry.
 const scope = path.join(r.state, 'swarm', sourceId, 'probe-scope.json')

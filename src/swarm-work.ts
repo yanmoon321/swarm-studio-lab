@@ -11,7 +11,7 @@ type Emit = (event: Work) => void
 // Never publish provider output, tool arguments or reasoning. The two kinds of
 // free text allowed on the board are explicit messages and scoped file edits.
 const secret =
-  /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|密码|密钥|凭据)\s*["']?\s*[:=]|(?:bearer\s+|sk-|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-)[\w.-]{10,}|:\/\/[^/\s]+:[^/\s]+@|https?:\/\/127\.0\.0\.1:\d+\/[\da-f-]{36}|[\w+/=-]{64,}/i
+  /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|密码|密钥|凭据)\s*["']?\s*[:=]|(?:bearer\s+|sk-|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-)[\w.-]{10,}|:\/\/[^/\s]+:[^/\s]+@|https?:\/\/127\.0\.0\.1:\d+\/(?:(?:candidate|proof)\/)?[\da-f-]{36}|[\w+/=-]{64,}/i
 const pem = /-----BEGIN [^\r\n]*PRIVATE KEY-----/i
 const withheld = '[已隐藏敏感内容]'
 export function safeMessage(text: string) {
@@ -112,7 +112,7 @@ export function codexStream(
   boundary?: Pick<ReturnType<typeof prepareProbe>, 'matches' | 'completed'>,
   diagnostic?: () => string,
   observe?: (entry: unknown) => void,
-  gate?: Pick<ReturnType<typeof reviewGate>, 'allow' | 'lost'> & Partial<Pick<ReturnType<typeof candidateGate>, 'candidate'>>,
+  gate?: Pick<ReturnType<typeof reviewGate>, 'allow' | 'lost'> & Partial<Pick<ReturnType<typeof candidateGate>, 'candidate' | 'assertion'>>,
   checks?: { matches(cmd: string): boolean; completed(ok: boolean, output: unknown): boolean },
 ) {
   let line = ''
@@ -132,6 +132,8 @@ export function codexStream(
     if (!item || (!start && entry.type !== 'item.completed')) return
     if (item.type === 'mcp_tool_call' && item.server === 'aw_swarm' && item.tool === 'swarm_candidate')
       return gate?.candidate?.(start, item.id, item.status, item.result)
+    if (item.type === 'mcp_tool_call' && item.server === 'aw_swarm' && item.tool === 'swarm_assert')
+      return gate?.assertion?.(start, item.id, item.status, item.result)
     if (item.type === 'command_execution') {
       if (typeof item.command !== 'string') return gate?.lost()
       const command = invocation(item.command)

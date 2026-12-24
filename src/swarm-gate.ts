@@ -83,6 +83,8 @@ function receiptGate(opened: () => void, commands: Set<string>, intact: () => bo
   publish?: (packet: string) => void, cleanup?: () => void, serial = false) {
   const waiting = new Set<() => void>()
   const requests = new Set<string>()
+  const assertions = new Set<string>()
+  const receipts = new Set<string>()
   let served = false
   // Mark each execution by its start, never by the moment its output arrived.
   // false = began before the merge, null = already completed. Neither can
@@ -123,6 +125,27 @@ function receiptGate(opened: () => void, commands: Set<string>, intact: () => bo
         ready = true
         opened()
       }
+    },
+    admitted: () => !closed && (serial || served),
+    submitted(text: string) {
+      if (closed || (!serial && !served)) throw Error('尚未接收合并候选')
+      const receipt = text + '\nmeasured-' + randomUUID()
+      receipts.add(receipt)
+      return receipt
+    },
+    assertion(start: boolean, id: unknown, status: unknown,
+      result?: {isError?: boolean; is_error?: boolean; content?: {type:string; text?:string}[]}) {
+      if (closed || typeof id !== 'string' || !id) { invalid = true; return }
+      if (start) {
+        if (ids.has(id)) invalid = true
+        assertions.add(id)
+        ids.set(id,null)
+        return
+      }
+      const part = result?.content?.[0]
+      if (!assertions.delete(id) || !ready || status !== 'completed' || result?.isError || result?.is_error ||
+          result?.content?.length !== 1 || part?.type !== 'text' || !part.text || !receipts.delete(part.text))
+        invalid = true
     },
     release(text: string) {
       if (closed || packet) throw Error('候选放行已失效')
@@ -166,7 +189,7 @@ function receiptGate(opened: () => void, commands: Set<string>, intact: () => bo
     },
     assertReady() {
       if (closed || !ready) throw Error('缺少本轮合并候选与增量证据的完整接收凭据')
-      if (invalid || [...ids.values()].some(entry => entry && !entry.wait))
+      if (invalid || assertions.size || receipts.size || [...ids.values()].some(entry => entry && !entry.wait))
         throw Error('候选放行后命令事件不完整，无法核实全部检查')
     },
     close() {

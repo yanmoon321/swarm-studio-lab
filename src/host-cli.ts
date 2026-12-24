@@ -8,7 +8,7 @@ import { hostStatus, launchTools, shells } from './hosts.js'
 import { backlog, reviewSkills, template, handoffPrompt, validate } from './docs.js'
 
 export async function hostCommand(action: string, args: string[]) {
-  if (action === 'swarm-post' || action === 'swarm-read')
+  if (action === 'swarm-post' || action === 'swarm-read' || action === 'swarm-assert')
     return (await import('./swarm-mail.js')).memberMail(action, args)
   if (action === 'swarm' || action === 'delegate')
     return (await import('./swarm.js')).swarm(args, action === 'delegate')
