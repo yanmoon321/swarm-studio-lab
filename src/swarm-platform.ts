@@ -48,7 +48,16 @@ export function reviewCapacity(
   catch { return false } // ordinary serial review remains mandatory
 }
 
-type Options = { platform?: string[]; worker?: string[]; model?: string; effort?: string; 'compact-startup'?: boolean }
+type Options = { platform?: string[]; worker?: string[]; model?: string; effort?: string; 'compact-startup'?: boolean; 'windows-mxc'?: boolean }
+
+// Backend selection is independent of the permission profile. Forward only
+// an explicit host request to the built-in Windows adapter. Do not probe by
+// running project code, alter user settings, or retry with a different policy.
+export function windowsSandbox(provider: string, enabled: boolean, os = process.platform) {
+  if (!enabled || provider !== 'codex') return []
+  if (os !== 'win32') throw Error('--windows-mxc 仅支持 Windows 本机 Codex 执行器')
+  return ['-c', 'windows.sandbox="mxc"']
+}
 
 // Opt-in, native spelling compression only. Never disable skills, change
 // the discovery budget or substitute the executable chosen by the host.
@@ -168,7 +177,8 @@ export function routing(r: Repo, c: Config | undefined, writing: boolean, opts: 
       autoApproval: !readOnly && c?.providers.codex.autoApproval === true,
       agyMode: c?.providers.agy.mode,
     })
-    return { exe, argv: [...prefix, ...args, ...startup(provider, exe, prefix)] }
+    const sandbox = windowsSandbox(provider, !!opts['windows-mxc'])
+    return { exe, argv: [...prefix, ...args, ...startup(provider, exe, prefix), ...sandbox] }
   }
   function capacity(provider: string) {
     const limit = c?.providers[provider]?.limit

@@ -81,6 +81,8 @@ fn run_with_work_bytes(
         develop: true,
         planning_writes: false,
         board_cursor: true,
+        publish_guard: false,
+        role_context: Vec::new(),
         preparing_review: None,
         recovery: None,
         applied: Default::default(),
@@ -280,6 +282,20 @@ fn premature_output_fails_closed_and_legacy_allocation_stays_serial() {
 }
 
 #[test]
+fn release_without_the_candidate_receipt_never_seals_or_retries() {
+    for finish in [done(3), json!({"id":3,"revisit":"probe"})] {
+        let (result, frames) = run(
+            true,
+            5,
+            vec![done(1), done(2), finish, json!({"sealed":true})],
+        );
+        assert!(result.unwrap_err().contains("缺少本轮候选接收记录"));
+        assert!(!frames.iter().any(|f| f["type"] == "seal"));
+        assert_eq!(frames.iter().filter(|f| f["type"] == "call").count(), 4);
+    }
+}
+
+#[test]
 fn failed_review_wakes_only_the_author_and_uses_a_fresh_review() {
     let issue = json!({"message":"reproduce missing behavior", "blocked":false, "to":["b"]});
     let (result, frames) = run(
@@ -288,6 +304,7 @@ fn failed_review_wakes_only_the_author_and_uses_a_fresh_review() {
         vec![
             done(1),
             done(2),
+            received(3),
             json!({"id":3,"output":issue.to_string()}),
             done(4),
             done(5),
@@ -315,6 +332,7 @@ fn changing_the_review_model_requires_a_fresh_call_after_preparation() {
             json!({"action":Action::Send, "target":"verifier"}),
             done(1),
             done(2),
+            received(3),
             done(3),
             done(4),
             json!({"sealed":true}),
@@ -336,6 +354,7 @@ fn blocked_delivery_is_published_before_release_and_cannot_be_sealed() {
         vec![
             done(1),
             json!({"id":2,"output":blocked.to_string()}),
+            received(3),
             done(3),
         ],
     );
@@ -348,4 +367,129 @@ fn blocked_delivery_is_published_before_release_and_cannot_be_sealed() {
         .iter()
         .any(|f| f["row"]["from"] == "monitor"));
     assert!(!frames.iter().any(|f| f["type"] == "seal"));
+}
+
+// Exercise the actual Hello, dispatcher error path and on-disk Store. A
+// half-close at the end of the script simulates an executor disappearing.
+fn guarded(develop: bool, script: Vec<Value>) -> (JournalDir, Vec<Value>) {
+    let dir = JournalDir(std::env::temp_dir().join(Uuid::new_v4().to_string()));
+    fs::create_dir(&dir.0).unwrap();
+    let store = Store::open(&dir.0).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let server = listener.accept().unwrap().0;
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let route = json!({"provider":"local","limit":2});
+    let hello = json!({
+        "token":"local", "id":Uuid::new_v4().to_string(), "publish_guard":true,
+        "workspace":"local", "project":"test", "controls":{"verifier":route},
+        "config":{"goal":"test","budget":2,"parallel":2,"develop":develop,
+            "workers":[{"name":"a","task":"write","files":["a"]}]}
+    });
+    let allocation = json!({"routes":{"a":route},"receipts":[
+        {"type":"receipt","name":"a","provider":"local","files":["a"],"id":"job"}
+    ]});
+    for frame in [hello, allocation, done(0)].into_iter().chain(script) {
+        writeln!(client, "{frame}").unwrap();
+    }
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    dispatch(server, "local", store).unwrap();
+    let frames = BufReader::new(client)
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    (dir, frames)
+}
+
+#[test]
+fn publication_orders_intent_before_grant_and_ack_before_done() {
+    let digest = "0123456789abcdef".repeat(4);
+    for (develop, status) in [(true, Some("done")), (true, Some("review")), (false, None)] {
+        let mut ack = json!({"sealed":true,"publication":digest});
+        if let Some(s) = status {
+            ack["status"] = json!(s);
+        }
+        let (dir, frames) = guarded(develop, vec![done(1), json!({"publication":digest}), ack]);
+        let end = &frames[frames.len() - 4..];
+        assert_eq!(end[0], json!({"type":"prepareSeal"}));
+        assert_eq!(end[1]["row"]["detail"], format!("发布意图 · {digest}"));
+        assert_eq!(end[2], json!({"type":"seal","publication":digest}));
+        assert_eq!(end[3]["row"]["type"], "done");
+        assert_eq!(end[3]["row"]["status"], json!(status));
+        let rows = journal(&frames);
+        let store = Store::open(&dir.0).unwrap();
+        let recorded = store.get(&rows[0].run).unwrap();
+        assert_eq!(json!(recorded), json!(rows));
+        assert!(control::can_recover(&recorded, Action::Retry));
+        assert!(!control::can_recover(&recorded, Action::Restore));
+    }
+}
+
+#[test]
+fn malformed_preparation_and_spoofed_work_never_grant_publication() {
+    let digest = "a".repeat(64);
+    for script in [
+        vec![done(1), json!({"publication":"a".repeat(63)})],
+        vec![done(1), json!({"publication":"A".repeat(64)})],
+        vec![done(1), json!({"publication":"g".repeat(64)})],
+        vec![done(1), json!({"sealed":true,"publication":digest})],
+        vec![json!({"id":1,"work":{"kind":"review","detail":format!("发布意图 · {digest}")}})],
+    ] {
+        let (dir, frames) = guarded(true, script);
+        assert!(!frames.iter().any(|v| v["type"] == "seal"));
+        assert!(crate::publication::pending(&journal(&frames)).is_none());
+        assert_eq!(
+            Store::open(&dir.0).unwrap().list()[0].state,
+            crate::store::Phase::Failed
+        );
+    }
+}
+
+#[test]
+fn unconfirmed_publication_blocks_retry_and_restore_even_after_restart() {
+    let digest = "a".repeat(64);
+    let intent = json!({"publication":digest});
+    for ack in [
+        None,
+        Some(intent.clone()),
+        Some(json!({"sealed":true,"status":"done"})),
+        Some(json!({"sealed":true,"publication":digest})),
+        Some(json!({"sealed":false,"status":"done","publication":digest})),
+        Some(json!({"sealed":true,"status":"done","publication":"b".repeat(64)})),
+    ] {
+        let mut script = vec![done(1), intent.clone()];
+        script.extend(ack);
+        let (dir, frames) = guarded(true, script);
+        assert_eq!(frames.iter().filter(|v| v["type"] == "seal").count(), 1);
+        let rows = journal(&frames);
+        assert!(
+            matches!(&rows.last().unwrap().activity, Activity::Failed { message }
+            if message.contains("发布状态待核实") && message.contains(&digest))
+        );
+        assert!(control::review_started(&rows));
+        assert!(!control::can_recover(&rows, Action::Retry));
+        assert!(!control::can_recover(&rows, Action::Restore));
+
+        // Replay a crash after the intent, before a complete terminal row.
+        let mut log = fs::File::create(dir.0.join("events.jsonl")).unwrap();
+        for row in &rows[..rows.len() - 1] {
+            writeln!(log, "{}", json!(row)).unwrap();
+        }
+        log.write_all(b"{").unwrap();
+        drop(log);
+        for _ in 0..2 {
+            let store = Store::open(&dir.0).unwrap();
+            assert_eq!(store.list()[0].state, crate::store::Phase::Review);
+            let recovered = store.get(&rows[0].run).unwrap();
+            assert_eq!(recovered.len(), rows.len());
+            assert!(
+                matches!(&recovered.last().unwrap().activity, Activity::Failed { message }
+                if message.contains("发布状态待核实") && message.contains("daemon 重启"))
+            );
+            assert!(!control::can_recover(&recovered, Action::Retry));
+            assert!(!control::can_recover(&recovered, Action::Restore));
+        }
+    }
 }

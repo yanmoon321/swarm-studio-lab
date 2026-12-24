@@ -6,9 +6,10 @@ import path from 'node:path'
 import { checkout } from './swarm-checkout.js'
 import { publish } from './swarm-publish.js'
 import { covers } from './ownership.js'
-import { file, git, save, type Repo } from './workspace.js'
+import { file, git, hash, save, type Repo } from './workspace.js'
 import { snapshot } from './runtime.js'
 import type { Job } from './jobs.js'
+import type { Entry } from '../web/protocol.js'
 
 function digest(root: string, name: string) {
   const p = file(root, name)
@@ -145,7 +146,24 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
   let turn = 0
   let submitted = ''
   const targets = new Map<string, string>()
+  const owners = new Map<string, string>()
   let accepted = new Map<string, string>()
+  const allocation = () => JSON.stringify([...writers].map(([name, j]) =>
+    [name, j.id, j.task, j.baseline, j.owns, j.directories]))
+  const assigned = allocation()
+  function authorize(name: string, n: string) {
+    const job = writers.get(name)
+    if (!job || !covers(job, n) || /^(?:\.agent-workflow|\.codex|\.agents|\.claude)(?:\/|$)/i.test(n))
+      throw Error('@' + name + ' 修改了未分配的文件 ' + n)
+  }
+  function checkFiles(root: string, job: Job) {
+    // Empty and ignored directories do not appear in Git's change listing.
+    for (const p of job.owns ?? []) {
+      if (job.directories?.includes(p)) continue
+      if (fs.lstatSync(file(root, p), { throwIfNoEntry: false })?.isDirectory())
+        throw Error('未分配的目录不能替代负责文件 ' + p)
+    }
+  }
   function current(expected?: string) {
     if (treeId(file(state, 'private')) !== stamp) throw Error('独立目录已被替换')
     const revision = signature(r.root)
@@ -185,8 +203,13 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
 
   async function assemble(): Promise<string[] | undefined> {
     candidate = ''
+    // Invalidate the previous round on disk before any fallible merge work.
+    // Recovery also checks the daemon's turn, even if this write itself failed.
+    // The public "turn" field identifies a completely materialized snapshot.
+    // Older readers may only check that field, without inspecting the tombstone.
+    save(file(state, 'candidate.json'), JSON.stringify({ batch, assemblingTurn: ++turn, assembling: true }))
     current(branch)
-    const dest = file(base, 'candidate-' + ++turn)
+    const dest = file(base, 'candidate-' + turn)
     const preview = turn === 1 ? prepared : undefined
     prepared = undefined
     const roots = [seed, ...locations.values()]
@@ -210,26 +233,25 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
       if (delta(baseline, members.pop()!).length) throw Error('预备验收工作区与基线不符')
     } else duplicate(seed, [dest])
     targets.clear()
+    owners.clear()
+    if (allocation() !== assigned) throw Error('开发分工已变化')
     const merged = new Map<string, string>()
     for (const [i, [name, src]] of [...locations].entries()) {
       const job = writers.get(name)!
       const after = members[i]
       const changed = delta(baseline, after)
       for (const n of changed) {
-        if (
-          !job.owns?.length ||
-          !covers(job.owns, n) ||
-          targets.has(n) ||
-          /^(?:\.agent-workflow|\.codex|\.agents|\.claude)(?:\/|$)/i.test(n)
-        )
-          throw Error('@' + name + ' 修改了未分配的文件 ' + n)
+        authorize(name, n)
+        if (targets.has(n)) throw Error('重复修改 ' + n)
         const original = digest(dest, n)
         if (original !== digest(r.root, n)) throw Error('源文件已变更或被忽略 ' + n)
         targets.set(n, original)
+        owners.set(n, name)
         const value = digest(src, n)
         if (after.has(n) && after.get(n) !== value) throw Error('合并期间成员文件已变化 ' + n)
         merged.set(n, value)
       }
+      checkFiles(src, job)
       if (changed.length) publish(dest, src, changed, () => {})
     }
     current(branch)
@@ -239,14 +261,22 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     const changes = submitted ? delta(accepted, merged) : undefined
     const next = snapshot({ ...r, root: dest })
     // A failed run can be inspected again without executing any write in the original.
-    save(file(state, 'candidate.json'), JSON.stringify({ turn, head, submitted: next }))
+    save(file(state, 'candidate.json'), JSON.stringify({ batch, turn, head, submitted: next, tree: treeId(dest) }))
     submitted = next
     accepted = merged
     candidate = dest
     return changes
   }
-  function apply() {
+  function publicationDigest() {
     if (!candidate) throw Error('尚未生成待验收工作区')
+    if (allocation() !== assigned) throw Error('开发分工已变化')
+    return hash(JSON.stringify({
+      batch, branch, initial, submitted, turn, assigned,
+      changes: [...targets].map(([path, original]) => [owners.get(path), path, original, accepted.get(path)]),
+    }))
+  }
+  function apply() {
+    publicationDigest()
     function unchanged() {
       current(branch)
       if (
@@ -254,7 +284,12 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
         snapshot({ ...r, root: candidate }) !== submitted
       )
         throw Error('合并结果在验收期间已变化')
+      for (const job of writers.values()) {
+        checkFiles(candidate, job)
+        checkFiles(r.root, job)
+      }
       for (const [n, original] of targets) {
+        authorize(owners.get(n)!, n)
         if (digest(r.root, n) !== original || digest(candidate, n) !== accepted.get(n))
           throw Error('待写回文件已变化 ' + n)
       }
@@ -278,6 +313,7 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
   return {
     prepareReview,
     assemble,
+    publicationDigest,
     apply,
     clear,
     root(name: string) {
@@ -289,14 +325,38 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
 
 // Retrying a failed isolated build must inspect the actual merged files, not
 // the original checkout which never received those changes.
-export function retained(r: Repo, previous: string) {
+export function retained(r: Repo, previous: string, expectedTurn?: number) {
   const state = file(r.state, 'swarm/' + previous)
   const meta = file(state, 'candidate.json')
   if (!fs.existsSync(meta) || !fs.existsSync(file(state, 'private'))) return
-  const { turn, head, submitted } = JSON.parse(fs.readFileSync(meta, 'utf8'))
+  const { batch, turn, head, submitted, tree, assembling } = JSON.parse(fs.readFileSync(meta, 'utf8'))
+  if (assembling) return
   if (!Number.isSafeInteger(turn) || turn < 1) throw Error('候选版本编号无效')
+  if ((batch !== undefined && batch !== previous) || (expectedTurn !== undefined && expectedTurn !== turn))
+    throw Error('保留的候选版本与原验收轮次不符')
   const root = file(state, 'private/candidate-' + turn)
-  if (git(root, 'rev-parse', 'HEAD') !== head || snapshot({ ...r, root }) !== submitted)
+  if (!fs.existsSync(root)) return
+  if ((tree !== undefined && tree !== treeId(root)) ||
+      git(root, 'rev-parse', 'HEAD') !== head || snapshot({ ...r, root }) !== submitted)
     throw Error('保留的验收版本已变化')
+  return root
+}
+
+// The daemon persists Active before the adapter even starts assembly. A
+// failed second merge therefore cannot fall back to a self-consistent C1.
+export function reviewTurn(source: Entry[]) {
+  if (source.at(-1)?.type !== 'failed') return
+  const early = source.some(e => e.type === 'work' && e.name === 'verifier' &&
+    e.kind === 'review' && e.detail === '并行准备验收')
+  if (!early && !source.some(e => e.type === 'receipt')) return
+  const count = source.filter(e => e.type === 'active' && e.name === 'verifier').length
+  if (early && !count) throw Error('缺少原始候选验收轮次')
+  return count || undefined
+}
+
+export function recoverRoot(r: Repo, previous: string, turn?: number) {
+  if (turn === undefined) return
+  const root = retained(r, previous, turn)
+  if (!root) throw Error('缺少原始合并候选，不能在原工作区重验')
   return root
 }

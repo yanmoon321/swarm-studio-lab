@@ -7,6 +7,7 @@ import { swarm } from './swarm.js'
 import { collaborationEvidence, sharedRules } from './swarm-review.js'
 import { restoreCases } from './swarm-replay.js'
 import { restoreContext } from './swarm-context.js'
+import { reviewTurn } from './swarm-isolation.js'
 import type { Entry } from '../web/protocol.js'
 
 // Invoked only by the daemon. Never replay argv, write permissions or commands from a journal.
@@ -111,14 +112,17 @@ if (fs.existsSync(scope)) {
   for (const group of groups)
     if (!commonJS.some(g => JSON.stringify(g) === JSON.stringify(group))) commonJS.push(group)
 }
+// Follow the original run, including when a previous read-only retry succeeded.
+// Only a failed write with a verifier can have an unpublished target.
+const candidateTurn = reviewTurn(source)
 const board = [
+  candidateTurn
+    ? '本次只读核对原运行第 ' + candidateTurn + ' 轮合并候选，不写回。'
+    : '本次只读核对当前工作区。结论仅适用于当前现场，不能证明历史候选通过。',
   ...rules.map((rule, i) => 'K' + (i + 1) + ' ' + rule),
   ...collaborationEvidence(source),
   ...messages.slice(-16),
   ...(note ? ['用户补充 ' + JSON.stringify(note)] : []),
 ].join('\n')
 const context = restoreContext(r.root, path.join(r.state, 'swarm', sourceId), source)
-// A failed preview is never equivalent to the user's original checkout.
-const requireCandidate = retry && source.at(-1)?.type === 'failed' && source.some(e =>
-  e.type === 'work' && e.name === 'verifier' && e.kind === 'review' && e.detail === '并行准备验收')
-await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, commonJS, replay, context, requireCandidate })
+await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, commonJS, replay, context, candidateTurn })

@@ -1,6 +1,7 @@
 //! Web requests and executor frames are consumed on one scheduler thread per run.
 use crate::{
-    store::{Activity, Store},
+    publication,
+    store::{Activity, Entry, Store},
     Result,
 };
 use axum::{
@@ -185,22 +186,28 @@ pub(super) fn review_started(rows: &[crate::store::Entry]) -> bool {
     false
 }
 
+pub(super) fn can_recover(rows: &[Entry], action: Action) -> bool {
+    if publication::pending(rows).is_some() {
+        return false;
+    }
+    match (action, rows.last().map(|e| &e.activity)) {
+        (Action::Restore, Some(Activity::Failed { .. })) => true,
+        (Action::Retry, Some(Activity::Failed { .. } | Activity::Done { .. })) => {
+            review_started(rows)
+        }
+        _ => false,
+    }
+}
+
 fn terminal(store: &Store, id: &str) -> (bool, bool) {
     let Some(rows) = store.get(id) else {
         return (false, false);
     };
-    let failed = matches!(
-        rows.last().map(|e| &e.activity),
-        Some(Activity::Failed { .. })
-    );
-    let finished = failed
-        || matches!(
-            rows.last().map(|e| &e.activity),
-            Some(Activity::Done { .. })
-        );
-    let available =
-        finished && store.hub.root(id).is_some() && std::env::var_os("SWARM_NODE").is_some();
-    (available && failed, available && review_started(&rows))
+    let available = store.hub.root(id).is_some() && std::env::var_os("SWARM_NODE").is_some();
+    (
+        available && can_recover(&rows, Action::Restore),
+        available && can_recover(&rows, Action::Retry),
+    )
 }
 pub async fn session(State(db): State<Store>) -> Json<Value> {
     Json(json!({"token":db.hub.token}))

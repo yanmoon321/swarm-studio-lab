@@ -48,6 +48,12 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
   // JSONL has no parent IDs. Classify only isolated tool_call intervals
   // containing complete child pairs. Overlapping wrappers have no unique owner.
   let batch: { read: boolean; post: boolean; other: boolean } | undefined
+  // For a closed, unambiguous wrapper, measure the gap to its first command
+  // since the later of wrapper start and the last completed child. If another
+  // child is still running, attribution is ambiguous. The gap can include
+  // local code and tool dispatch. It does not measure sandbox startup alone.
+  let lead: { since: number; command?: boolean; ms?: number } | undefined
+  let commandBatches = 0, commandLeadMs = 0, longestCommandLeadMs = 0
   function spans(type: string) {
     if (type === 'command_execution') return [all, command, both]
     if (type === 'mcp_tool_call') return [all, mcp, both]
@@ -55,10 +61,17 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
   }
   function discard(type: string) {
     unmatched++
+    lead = undefined
     batch = undefined
     for (const span of spans(type)) span.discard()
   }
   function closeBatch() {
+    if (batch && !active.size && lead?.ms !== undefined) {
+      commandBatches++
+      commandLeadMs += lead.ms
+      longestCommandLeadMs = Math.max(longestCommandLeadMs, lead.ms)
+    }
+    lead = undefined
     stats.batches++
     if (!batch || active.size || (!batch.other && !batch.read && !batch.post)) stats.unclassifiedBatches++
     else if (!batch.read && !batch.post) stats.otherBatches++
@@ -104,8 +117,13 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
           discard(before.type)
           return discard(item.type)
         }
-        if (item.type === 'tool_call')
+        if (item.type === 'tool_call') {
           batch = active.size ? undefined : { read: false, post: false, other: false }
+          lead = batch ? { since: at } : undefined
+        } else if (lead && !lead.command && item.type === 'command_execution') {
+          lead.command = true
+          if (active.size === 1) lead.ms = at - lead.since
+        }
         active.set(item.id, { type: item.type, mail: mail(item) })
         for (const span of spans(item.type)) span.begin(at)
         return
@@ -118,6 +136,7 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
       calls++
       for (const span of spans(item.type)) span.end(at)
       if (item.type === 'tool_call') return closeBatch()
+      if (lead && !lead.command) lead.since = at
       const kind = mail(item)
       const category = before.mail && kind && before.mail !== kind ? undefined : before.mail ?? kind
       if (!category) batch = undefined
@@ -151,6 +170,7 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
         drainMs: completed === undefined ? undefined : elapsedMs - completed,
         ...(detailed && (calls || unmatched || active.size) ? { toolStats: {
           ...stats, unmatchedEvents: unmatched + active.size, firstCommandMs,
+          ...(commandBatches ? { commandBatches, commandLeadMs, longestCommandLeadMs } : {}),
           commandUnionMs: command.elapsed(), mcpUnionMs: mcp.elapsed(), commandMcpUnionMs: both.elapsed(),
         } } : {}),
       }

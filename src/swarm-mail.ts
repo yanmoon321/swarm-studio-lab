@@ -81,6 +81,7 @@ export async function memberMail(action: string, args: string[]): Promise<void> 
 type Post = { from: string; to: string[]; seq?: number }
 type Inbox<T> = {
   remember(to: string[], intent: string, replyTo: number | null | undefined, message: string): void
+  pending?(replyTo: number, seen: number): number | undefined
   render(posts: readonly T[]): unknown
 }
 export async function mailbox<T extends Post>(
@@ -98,133 +99,150 @@ export async function mailbox<T extends Post>(
   const addressed = (p: Post, name: string) =>
     p.from === 'user' && (delivered(p, name) || p.to.includes('coordinator'))
   const members = new Set<string>()
+  const candidates = new Map<string, (signal: AbortSignal) => Promise<string>>()
   const proofs = new Map<string, ReturnType<typeof proofChannel>>()
   const http = createServer(async (req, res) => {
     const key = req.url ?? ''
     const turn = turns.get(key)
     const proof = proofs.get(key)
-    if ((!turn && !proof) || req.headers.origin !== undefined || req.headers.host !== address || req.method !== 'POST') {
+    const candidate = candidates.get(key)
+    if ((!turn && !proof && !candidate) || req.headers.origin !== undefined || req.headers.host !== address || req.method !== 'POST') {
       res.writeHead(404).end()
       return
     }
-    if (!turn) return proof!.accept(req, res)
+    if (proof) return proof.accept(req, res)
     const server = new McpServer({ name: 'aw_swarm', version: '1.0.0' })
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
     })
     const result = (text: string) => ({ content: [{ type: 'text' as const, text }] })
-    server.registerTool(
-      'swarm_post',
-      {
-        description:
-          '立即向共享板发消息。to 填收件人，all 广播，空列表公布进度。默认 info 仅同步。需要行动时明确指定意图。replyTo 对应原消息 seq。',
-        inputSchema: {
-          to: z.array(z.string().max(33)).max(6),
-          message: z.string().trim().min(1).max(4000),
-          intent: z.enum(intents).optional(),
-          replyTo: z.number().int().positive().nullable().optional(),
+    if (candidate) {
+      server.registerTool('swarm_candidate', {
+        description: '等候本轮合并，返回已核对的候选、增量消息和必验清单。',
+        inputSchema: {}, annotations: { readOnlyHint: true },
+      }, async (_args, { signal }) => {
+        const disconnect = new AbortController()
+        res.once('close', () => disconnect.abort())
+        const packet = await candidate(AbortSignal.any([signal, disconnect.signal]))
+        if (!candidates.has(key)) throw Error('本轮已结束')
+        return result(packet)
+      })
+    } else if (turn) {
+      server.registerTool(
+        'swarm_post',
+        {
+          description:
+            '立即向共享板发消息。to 填收件人，all 广播，空列表公布进度。默认 info 仅同步。需要行动时明确指定意图。replyTo 对应原消息 seq。',
+          inputSchema: {
+            to: z.array(z.string().max(33)).max(6),
+            message: z.string().trim().min(1).max(4000),
+            intent: z.enum(intents).optional(),
+            replyTo: z.number().int().positive().nullable().optional(),
+          },
         },
-      },
-      ({ to, message, intent = 'info', replyTo }) => {
-        if (!turns.has(key) || turn.remaining <= 0) throw Error('本轮已结束或消息已达上限')
-        const names = [...new Set(to.map((n) => n.replace(/^@/, '')))]
-        if (replyTo != null && !posts.some((p) => p.seq === replyTo))
-          throw Error('回复序号不存在，请核对消息板')
-        if (names.some((n) => n === turn.name || (n !== 'all' && !members.has(n))))
-          throw Error('可点名的其他成员 ' + [...members].filter((n) => n !== turn.name).join(', '))
-        const body = safeMessage(message)
-        if ([...body].length > 8000) throw Error('敏感信息遮罩后超过消息板上限，请移除敏感内容并精简')
-        turn.remaining--
-        send({ id: turn.id, post: { to: names, message: body, blocked: false, intent, replyTo } })
-        if (body === message) turn.inbox?.remember(names, intent, replyTo, body)
-        return result(body === message.replaceAll('\r\n', '\n') ? '已提交' : '已提交，疑似敏感内容已隐藏')
-      },
-    )
-    server.registerTool(
-      'swarm_read',
-      {
-        description:
-          '默认取本轮提示或上次读取后的新消息。开工可用 waitForPeers 指定同伴名数组，收齐其定向或广播消息即返回，最多等 2.8 秒，勿轮询。full=true 查全板，waitForUser=true 等用户最多 30 秒，两者均不能与 waitForPeers 同用。' +
-          (turn.inbox ? '增量按 columns 列序，message 为 null 表示本人本轮原样发出的正文，full 可取原文。' : ''),
-        inputSchema: {
-          waitForUser: z.boolean().optional(),
-          full: z.boolean().optional(),
-          waitForPeers: z.array(z.string().min(1).max(33)).min(1).max(5).optional(),
+        ({ to, message, intent = 'info', replyTo }) => {
+          if (!turns.has(key) || turn.remaining <= 0) throw Error('本轮已结束或消息已达上限')
+          const names = [...new Set(to.map((n) => n.replace(/^@/, '')))]
+          if (replyTo != null && !posts.some((p) => p.seq === replyTo))
+            throw Error('回复序号不存在，请核对消息板')
+          if (names.some((n) => n === turn.name || (n !== 'all' && !members.has(n))))
+            throw Error('可点名的其他成员 ' + [...members].filter((n) => n !== turn.name).join(', '))
+          const body = safeMessage(message)
+          if ([...body].length > 8000) throw Error('敏感信息遮罩后超过消息板上限，请移除敏感内容并精简')
+          const pending = replyTo == null ? undefined : turn.inbox?.pending?.(replyTo, turn.seen)
+          turn.remaining--
+          send({ id: turn.id, post: { to: names, message: body, blocked: false, intent, replyTo } })
+          if (body === message) turn.inbox?.remember(names, intent, replyTo, body)
+          const receipt = body === message.replaceAll('\r\n', '\n') ? '已提交' : '已提交，疑似敏感内容已隐藏'
+          return result(pending ? receipt + '。相关修订 #' + pending + ' 未读，勿重发，用 swarm_read 核对。' : receipt)
         },
-      },
-      async ({ waitForUser, waitForPeers, full }, { signal }) => {
-        const closed = () => !turns.has(key) || res.destroyed || signal.aborted
-        if (closed()) throw Error('本轮已结束')
-        if (turn.reading) throw Error('已有一个读取请求在等待')
-        const peers = waitForPeers && new Set(waitForPeers.map(n => n.replace(/^@/, '')))
-        if (peers && waitForPeers) {
-          if (waitForUser || full) throw Error('waitForPeers 不可与 waitForUser 或 full 同用')
-          if (peers.size !== waitForPeers.length || peers.has(turn.name) || [...peers].some(n => !members.has(n)))
-            throw Error('waitForPeers 须指定不重复的其他在场成员')
-        }
-        turn.reading = true
-        res.once('close', () => { delete turn.reading })
-        if (waitForUser || peers) {
-          // Only an actual unread delivery to this member counts. A user
-          // intervention always wins, even when some peers have yet to reply.
-          const ready = (p: Post) => {
-            if (addressed(p, turn.name)) return true
-            if (!peers || !delivered(p, turn.name)) return false
-            peers.delete(p.from)
-            return peers.size === 0
+      )
+      server.registerTool(
+        'swarm_read',
+        {
+          description:
+            '默认取本轮提示或上次读取后的新消息。开工可用 waitForPeers 指定同伴名数组，收齐其定向或广播消息即返回，最多等 2.8 秒，勿轮询。full=true 查全板，waitForUser=true 等用户最多 30 秒，两者均不能与 waitForPeers 同用。' +
+            (turn.inbox ? '增量按 columns 列序，message 为 null 表示本人本轮原样发出的正文，full 可取原文。' : ''),
+          inputSchema: {
+            waitForUser: z.boolean().optional(),
+            full: z.boolean().optional(),
+            waitForPeers: z.array(z.string().min(1).max(33)).min(1).max(5).optional(),
+          },
+        },
+        async ({ waitForUser, waitForPeers, full }, { signal }) => {
+          const closed = () => !turns.has(key) || res.destroyed || signal.aborted
+          if (closed()) throw Error('本轮已结束')
+          if (turn.reading) throw Error('已有一个读取请求在等待')
+          const peers = waitForPeers && new Set(waitForPeers.map(n => n.replace(/^@/, '')))
+          if (peers && waitForPeers) {
+            if (waitForUser || full) throw Error('waitForPeers 不可与 waitForUser 或 full 同用')
+            if (peers.size !== waitForPeers.length || peers.has(turn.name) || [...peers].some(n => !members.has(n)))
+              throw Error('waitForPeers 须指定不重复的其他在场成员')
           }
-          if (!posts.slice(turn.seen).some(ready)) {
-            const waiting = new Promise<void>((resolve) => {
-              const finish = () => {
-                clearTimeout(timer)
-                res.off('close', finish)
-                signal.removeEventListener('abort', finish)
-                delete turn.wake
-                resolve()
+          turn.reading = true
+          res.once('close', () => { delete turn.reading })
+          if (waitForUser || peers) {
+            // Only an actual unread delivery to this member counts. A user
+            // intervention always wins, even when some peers have yet to reply.
+            const ready = (p: Post) => {
+              if (addressed(p, turn.name)) return true
+              if (!peers || !delivered(p, turn.name)) return false
+              peers.delete(p.from)
+              return peers.size === 0
+            }
+            if (!posts.slice(turn.seen).some(ready)) {
+              const waiting = new Promise<void>((resolve) => {
+                const finish = () => {
+                  clearTimeout(timer)
+                  res.off('close', finish)
+                  signal.removeEventListener('abort', finish)
+                  delete turn.wake
+                  resolve()
+                }
+                const timer = setTimeout(finish, peers ? 2800 : 30000)
+                turn.wake = post => { if (!post || ready(post)) finish() }
+                res.once('close', finish)
+                signal.addEventListener('abort', finish)
+              })
+              send({ id: turn.id, work: { kind: 'waiting', detail: peers ? '等待同伴消息' : '等待用户回复' } })
+              await waiting
+              if (closed()) {
+                if (turns.has(key)) send({ id: turn.id, work: { kind: 'result', detail: '读取已取消' } })
+                throw Error('本轮已结束')
               }
-              const timer = setTimeout(finish, peers ? 2800 : 30000)
-              turn.wake = post => { if (!post || ready(post)) finish() }
-              res.once('close', finish)
-              signal.addEventListener('abort', finish)
-            })
-            send({ id: turn.id, work: { kind: 'waiting', detail: peers ? '等待同伴消息' : '等待用户回复' } })
-            await waiting
-            if (closed()) {
-              if (turns.has(key)) send({ id: turn.id, work: { kind: 'result', detail: '读取已取消' } })
-              throw Error('本轮已结束')
+              const user = posts.slice(turn.seen).some(p => addressed(p, turn.name))
+              const detail = user ? '已收到用户回复' : !peers ? '暂未收到用户回复' :
+                peers.size ? '本次未收齐同伴消息' : '已收到指定同伴消息'
+              send({ id: turn.id, work: { kind: 'result', detail } })
             }
-            const user = posts.slice(turn.seen).some(p => addressed(p, turn.name))
-            const detail = user ? '已收到用户回复' : !peers ? '暂未收到用户回复' :
-              peers.size ? '本次未收齐同伴消息' : '已收到指定同伴消息'
-            send({ id: turn.id, work: { kind: 'result', detail } })
           }
-        }
-        const end = posts.length
-        const updates = full ? posts : posts.slice(turn.seen)
-        const through = posts.at(-1)?.seq
-        const reminder = through === undefined ? undefined : onRead?.(turn.name, through)
-        const body = full ? updates : turn.inbox ? turn.inbox.render(updates) : project ? updates.map(project) : updates
-        const response = result(JSON.stringify(body))
-        if (reminder && !turn.reminded) response.content.push({ type: 'text', text: reminder })
-        // An explicit final read can legitimately have no new posts. Keep the
-        // exact prefix frozen until the response flushes; a cancelled read
-        // must not consume a pending mention or advance the next cursor.
-        if (turn.seen < end || reminder !== undefined) {
-          res.once('finish', () => {
-            if (closed() || res.statusCode !== 200) return
-            turn.seen = end
-            if (reminder) turn.reminded = true
-            if (through !== undefined) {
-              turn.delivered++
-              turn.checkpoint?.()
-            }
-            send({ id: turn.id, seen: end })
-          })
-        }
-        return response
-      },
-    )
+          const end = posts.length
+          const updates = full ? posts : posts.slice(turn.seen)
+          const through = posts.at(-1)?.seq
+          const reminder = through === undefined ? undefined : onRead?.(turn.name, through)
+          const body = full ? updates : turn.inbox ? turn.inbox.render(updates) : project ? updates.map(project) : updates
+          const response = result(JSON.stringify(body))
+          if (reminder && !turn.reminded) response.content.push({ type: 'text', text: reminder })
+          // An explicit final read can legitimately have no new posts. Keep the
+          // exact prefix frozen until the response flushes; a cancelled read
+          // must not consume a pending mention or advance the next cursor.
+          if (turn.seen < end || reminder !== undefined) {
+            res.once('finish', () => {
+              if (closed() || res.statusCode !== 200) return
+              turn.seen = end
+              if (reminder) turn.reminded = true
+              if (through !== undefined) {
+                turn.delivered++
+                turn.checkpoint?.()
+              }
+              send({ id: turn.id, seen: end })
+            })
+          }
+          return response
+        },
+      )
+    }
     res.once('close', () => {
       void server.close()
     })
@@ -243,6 +261,20 @@ export async function mailbox<T extends Post>(
   const address = '127.0.0.1:' + addr.port
   return {
     members,
+    openCandidate(read: (signal: AbortSignal) => Promise<string>, timeout: number) {
+      const key = '/candidate/' + randomUUID()
+      candidates.set(key, read)
+      return {
+        url: 'http://' + address + key,
+        args: [
+          '-c', 'mcp_servers.aw_swarm.url="http://' + address + key + '"',
+          '-c', 'mcp_servers.aw_swarm.required=true',
+          '-c', 'mcp_servers.aw_swarm.tool_timeout_sec=' + timeout,
+          '-c', 'mcp_servers.aw_swarm.tools.swarm_candidate.approval_mode="approve"',
+        ],
+        close() { candidates.delete(key) },
+      }
+    },
     openProof(receive: ProofReceiver) {
       const key = '/proof/' + randomUUID()
       const proof = proofChannel(receive)
@@ -260,9 +292,10 @@ export async function mailbox<T extends Post>(
       posts.push(post)
       for (const turn of turns.values()) turn.wake?.(post)
     },
-    open(id: number, name: string, inbox?: Inbox<T>, checkpoint?: () => void) {
+    open(id: number, name: string, inbox?: Inbox<T>, checkpoint?: () => void, initial = posts.length) {
+      if (!Number.isSafeInteger(initial) || initial < 0 || initial > posts.length) throw Error('已交付消息前缀无效')
       const key = '/' + randomUUID()
-      const turn = { id, name, remaining: 16, seen: posts.length, inbox, delivered: 0, checkpoint }
+      const turn = { id, name, remaining: 16, seen: initial, inbox, delivered: 0, checkpoint }
       turns.set(key, turn)
       return {
         get deliveredReads() { return turn.delivered },
@@ -289,6 +322,7 @@ export async function mailbox<T extends Post>(
     close() {
       for (const turn of turns.values()) turn.wake?.()
       turns.clear()
+      candidates.clear()
       for (const proof of proofs.values()) proof.close()
       proofs.clear()
       http.close()

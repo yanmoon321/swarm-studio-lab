@@ -4,6 +4,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { createHash } from 'node:crypto'
 import { git, runtimeDir, type Repo } from './workspace.js'
+import { scopeMatcher, type Scope } from './scope.js'
 
 export function stamp(pid: number) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return ''
@@ -81,9 +82,10 @@ function deliveryInputs(owns: string[]) {
   return [...inputs]
 }
 
-function staged(omit: string[] = [], include?: string[]) {
+function staged(omit: string[] = [], include?: string[], noRenames = false) {
   return [
     'diff', '--cached', '--raw', '--no-abbrev', '-z',
+    ...(noRenames ? ['--no-renames'] : []),
     '--',
     ...(include ? include.map((p) => ':(top,literal)' + p) : ['.']),
     ...[runtimeDir, ...omit].map((p) => ':(top,exclude,literal)' + p),
@@ -93,31 +95,36 @@ const changed = [
   'ls-files', '--modified', '--deleted', '--others', '--exclude-standard',
   '-z', '--', '.', ':(top,exclude,literal)' + runtimeDir,
 ]
-function member(paths: string[]) {
-  const scope = new Set(paths)
-  return (name: string) => {
-    let part = name
-    while (part) {
-      if (scope.has(part)) return true
-      const at = part.lastIndexOf('/')
-      if (at < 0) break
-      part = part.slice(0, at)
+// Even a literal Git pathspec includes descendants. Project explicit grants
+// against actual index paths. Split cross-scope renames into deletion/addition
+// so the digest for one owner does not depend on the other side of a rename.
+function stagedProjection(r: Repo, raw: string) {
+  let fields: string[] | undefined
+  return (matches: (path: string) => boolean, omit = false) => {
+    fields ??= (/ [RC]\d+\0/.test(raw) ? git(r.root, ...staged([], undefined, true)) : raw).split('\0')
+    let index = ''
+    for (let i = 0; i < fields.length - 1; i += 2) {
+      const name = fields[i + 1]
+      if (!fields[i].startsWith(':') || !name) throw Error('暂存区路径记录无效')
+      if (matches(name) !== omit) index += fields[i] + '\0' + name + '\0'
     }
-    return false
+    return index
   }
 }
 type Phase = 'before' | 'after' | 'review'
-export function capture(r: Repo, owns?: string[], phase: Phase = 'after') {
+type Grant = Scope | string[]
+export function capture(r: Repo, owns?: Grant, phase: Phase = 'after') {
   return project(r, owns, phase, git(r.root, ...staged()))
 }
 
 // Reuse only the Git listings for this locked publication. Each owner still
 // gets a separate path-scoped index digest and a fresh content comparison.
-export function captureDeliveries(r: Repo, scopes: string[][], expected: string) {
+export function captureDeliveries(r: Repo, scopes: Grant[], expected: string) {
   const index = git(r.root, ...staged())
   const files = git(r.root, ...changed)
+  const projection = stagedProjection(r, index)
   return scopes.map((scope) => {
-    const view = project(r, scope, 'review', index, files)
+    const view = project(r, scope, 'review', index, files, projection)
     if (!view.delivery || view.full !== expected) throw Error('写回后工作区已变化，无法确认交付')
     return view.delivery
   })
@@ -125,7 +132,7 @@ export function captureDeliveries(r: Repo, scopes: string[][], expected: string)
 
 const exec = promisify(execFile)
 // Worker boundaries already await I/O. Keep synchronous callers inside dispatch.lock synchronous.
-export async function captureWorker(r: Repo, owns?: string[], phase: Phase = 'after') {
+export async function captureWorker(r: Repo, owns?: Grant, phase: Phase = 'after') {
   const read = (args: string[]) =>
     exec('git', ['-C', r.root, ...args], { windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
   // A failed read must not leave the sibling Git process using a checkout
@@ -136,18 +143,21 @@ export async function captureWorker(r: Repo, owns?: string[], phase: Phase = 'af
   return project(r, owns, phase, index.value.stdout, files.value.stdout)
 }
 
-function project(r: Repo, owns: string[] | undefined, phase: Phase, raw: string, names?: string) {
+function project(r: Repo, grant: Grant | undefined, phase: Phase, raw: string, names?: string,
+  projection = stagedProjection(r, raw)) {
   const digest = (index: string) => createHash('sha256').update(index).update('\0')
   const full = digest(raw)
-  // Staged renames crossing scopes must be evaluated by Git with the corresponding pathspec.
-  const exclude = owns?.length && phase !== 'review' ? member(owns) : undefined
-  const outside = exclude ? digest(raw ? git(r.root, ...staged(owns)) : '') : undefined
+  const legacy = Array.isArray(grant)
+  const owns = legacy ? grant : grant?.owns
+  const exclude = owns?.length && phase !== 'review' ? scopeMatcher(grant!) : undefined
+  const outside = exclude ? digest(!raw ? '' : legacy ? git(r.root, ...staged(owns)) : projection(exclude, true)) : undefined
   const paths = owns?.length && phase !== 'before' ? deliveryInputs(owns) : undefined
-  const include = paths && member(paths)
+  const include = paths && scopeMatcher(legacy ? paths : { owns: paths, directories: grant?.directories })
   // Git emits the complete literal paths (including both sides of renames) with -z.
   // Avoid expanding every possible ancestor config into the Windows command line.
-  const stagedInputs = raw && paths ? paths.filter((p) => raw.includes(p)) : []
-  const delivery = paths ? digest(stagedInputs.length ? git(r.root, ...staged([], stagedInputs)) : '') : undefined
+  const stagedInputs = legacy && raw && paths ? paths.filter((p) => raw.includes(p)) : []
+  const delivery = include ? digest(!legacy ? projection(include)
+    : stagedInputs.length ? git(r.root, ...staged([], stagedInputs)) : '') : undefined
   names ??= git(r.root, ...changed)
   const buf = Buffer.allocUnsafe(128 * 1024)
   for (const n of new Set(names.split('\0').filter(Boolean))) {

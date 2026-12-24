@@ -1,4 +1,5 @@
 use crate::control::{Action, Command, Hub, Intent, WorkKind};
+use crate::publication;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -184,6 +185,9 @@ impl Store {
                         Phase::Review
                     }
                     Activity::Done { .. } => Phase::Done,
+                    Activity::Failed { .. } if publication::pending(events).is_some() => {
+                        Phase::Review
+                    }
                     Activity::Failed { .. } => Phase::Failed,
                     _ => Phase::Running,
                 };
@@ -212,7 +216,7 @@ impl Store {
     pub fn get(&self, id: &str) -> Option<Vec<Entry>> {
         self.inner.lock().unwrap().runs.get(id).cloned()
     }
-    pub fn push(&self, id: &str, activity: Activity) -> Result<Entry, String> {
+    pub fn push(&self, id: &str, mut activity: Activity) -> Result<Entry, String> {
         let mut lock = self.inner.lock().unwrap();
         let prev = lock.runs.get(id);
         if prev.is_none() != matches!(activity, Activity::Start { .. })
@@ -222,6 +226,20 @@ impl Store {
             )
         {
             return Err("会话已关闭或编号冲突".into());
+        }
+        // Both a live disconnect and restart recovery come through here.
+        // Retain a terminal error for existing clients, and show the run as
+        // pending review without claiming the executor rolled back.
+        if let Some(digest) = prev.and_then(|rows| publication::pending(rows)) {
+            match &mut activity {
+                Activity::Done { .. } => {}
+                Activity::Failed { message } => {
+                    *message = format!(
+                        "发布状态待核实，请核对工作区、任务和交付记录，勿重复写入。发布摘要 {digest}。{message}"
+                    );
+                }
+                _ => return Err("已记录发布意图，等待封账".into()),
+            }
         }
         let row = Entry {
             run: id.into(),

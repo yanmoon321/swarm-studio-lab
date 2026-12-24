@@ -71,7 +71,14 @@ export function development(
   const scope = plans.flatMap((p) => p.job.owns ?? [])
   for (const { job } of plans) {
     if (!job.owns?.length) throw Error('隔离开发的任务书必须明确负责路径')
+    // A handwritten path may grant a directory that does not exist yet.
+    // Generated assignments always grant individual files, including new files.
+    job.directories = generated ? [] : job.owns.filter(p => {
+      const entry = fs.lstatSync(file(r.root, p), { throwIfNoEntry: false })
+      return !entry || entry.isDirectory()
+    })
   }
+  const publication = { owns: scope, directories: plans.flatMap(p => p.job.directories!) }
   for (let i = 0; i < scope.length; i++) disjoint([scope[i]], scope.slice(i + 1))
   const auto = plans.length === 1 && !builds[0].includes('=') && scope.length > 1
   const split = auto
@@ -108,7 +115,8 @@ export function development(
         const { job } = planJob(r, c, 'build', plans[0].job.task, ['--wait', ...flags(w.name, i)], undefined, undefined, splitBase)
         if (job.baseline !== plans[0].job.baseline || job.references !== plans[0].job.references)
           throw Error('拆分期间原始任务发生变化')
-        return { name: w.name, job: { ...job, owns: w.files } }
+        const directories = publication.directories.filter(p => w.files!.includes(p))
+        return { name: w.name, job: { ...job, owns: w.files, directories } }
       })
     }
     locked(r.state, () => {
@@ -127,7 +135,7 @@ export function development(
         job.stamp = identity
         if (auto || generated) job.swarmPartition = true
       }
-      before = capture(r, scope, 'before')
+      before = capture(r, publication, 'before')
       for (const { name, job } of approved) {
         put(r, job)
         writers.set(name, job)
@@ -161,14 +169,15 @@ export function development(
   function verifying() {
     return area!.assemble()
   }
-  function finish(problem?: string, proof?: string) {
+  function finish(problem?: string, proof?: string, handoff?: () => void) {
     if (!writers.size || !before) return
     const initial = before
     return locked(r.state, () => {
-      let error = problem
+      const reason = (e: unknown) => e instanceof Error && e.message.trim() || '发布过程中发生未知异常'
+      let error = problem === undefined ? undefined : problem.trim() || '交付已终止'
       let accept = false
       let rollback: (() => void) | undefined
-      if (!error) {
+      if (error === undefined) {
         try {
           const settings = config(r)
           const policy = settings.preferences
@@ -191,7 +200,7 @@ export function development(
             }
           }
           rollback = area!.apply()
-          const after = capture(r, scope)
+          const after = capture(r, publication)
           if (initial.outside !== after.outside)
             throw Error('团队负责路径以外出现修改，保留现场，请核对差异')
           const published = taskBaselines(r)
@@ -204,33 +213,46 @@ export function development(
             j.snapshot = after.full
           }
           const jobs = [...writers.values()]
-          const deliveries = captureDeliveries(r, jobs.map((j) => j.owns ?? []), after.full)
-          for (const [i, job] of jobs.entries()) job.delivery = deliveries[i]
+          const deliveries = captureDeliveries(r, jobs, after.full)
+          const end = new Date().toISOString()
+          for (const [i, job] of jobs.entries()) {
+            job.delivery = deliveries[i]
+            job.end = end
+            job.status = accept ? 'done' : 'review'
+            if (accept) {
+              job.confirmedAt = end
+              job.evidence = proof
+            }
+            job.child = job.error = undefined
+            put(r, job)
+          }
+          // Remain under the same workspace lock and keep rollback available
+          // through the last mandatory local record. Remote reporting follows seal.
+          handoff?.()
         } catch (e) {
           accept = false
-          error = (e as Error).message
+          error = reason(e)
           try {
             rollback?.()
           } catch (conflict) {
-            error += '。' + (conflict as Error).message
+            error += '。' + reason(conflict)
           }
         }
       }
-      const end = new Date().toISOString()
-      for (const j of writers.values()) {
-        j.end = end
-        j.status = error ? (fs.existsSync(cancelFile(r, j.id)) ? 'cancelled' : 'failed') : 'review'
-        j.error = error
-        if (accept) {
-          j.status = 'done'
-          j.confirmedAt = end
-          j.evidence = proof
+      if (error) {
+        const end = new Date().toISOString()
+        for (const j of writers.values()) {
+          j.end = end
+          j.status = fs.existsSync(cancelFile(r, j.id)) ? 'cancelled' : 'failed'
+          j.error = error
+          j.child = j.confirmedAt = j.delivery = j.evidence = undefined
+          j.snapshot = j.initialSnapshot = j.revision = undefined
+          try { put(r, j) }
+          catch (e) { error += '。任务记录待核实 ' + j.id + ' ' + reason(e) }
         }
-        j.child = undefined
-        put(r, j)
       }
       writers.clear()
-      if (error && !problem) throw Error(error)
+      if (error !== undefined && problem === undefined) throw Error(error)
       return accept ? 'done' : 'review'
     })
   }
@@ -239,6 +261,7 @@ export function development(
       if (!area && name === 'verifier') throw Error('缺少待验收版本')
       return area?.root(name) ?? r.root
     },
+    publicationDigest: () => area!.publicationDigest(),
     prepareReview(): string {
       if (!area) throw Error('开发工作区尚未就绪')
       return area.prepareReview()

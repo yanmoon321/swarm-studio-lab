@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { file, save } from './workspace.js'
-import { proofWrapper } from './swarm-channel.js'
+import { intactScripts, proofWrapper } from './swarm-channel.js'
 import { z } from 'zod'
 
 export const integerTarget = z.strictObject({
@@ -12,30 +12,75 @@ export const integerTarget = z.strictObject({
 })
 type IntegerTarget = z.infer<typeof integerTarget>
 
-// sample is private retry data. Only kind and index may go on the board.
+// Private retry data is a legacy single case or one ordered invocation
+// prefix. Only kind and the within-invocation index may go on the board.
 export type ProbeDiagnostic = { kind: string; index?: number; sample?: unknown }
 
 // This function becomes a standalone CJS file. Only the platform's read-only
 // verifier runs it. Neither the daemon nor the adapter loads project code.
-async function runProbe(root: string, modules: string[], tokens: string[], replayJSON: string, targets: IntegerTarget[]) {
+async function runProbe(
+  root: string, modules: string[], tokens: string[], replayJSON: string, targets: IntegerTarget[], offset = 0,
+) {
   const assert: typeof import('node:assert/strict') = require('node:assert/strict')
   const fs = require('node:fs') as typeof import('node:fs')
   const path = require('node:path') as typeof import('node:path')
   const { createHash } = require('node:crypto') as typeof import('node:crypto')
   const { createRequire } = require('node:module') as typeof import('node:module')
   const { isDeepStrictEqual } = require('node:util') as typeof import('node:util')
+  // Candidate modules have no use for the reviewer's private channels,
+  // even when this script is invoked directly without a relay.
+  for (const key of ['AGENT_WORKFLOW_SWARM_URL', 'AGENT_WORKFLOW_PROOF_URL', 'AGENT_WORKFLOW_CHECK_URL'])
+    delete process.env[key]
   const loadCandidate = createRequire(path.join(root, 'boundary.cjs'))
-  let kind = 'context', index = 0, digest = '-', original = ''
+  const prefix: string[] = []
+  let kind = 'context', index = 0
   try {
     assert.equal(fs.realpathSync(process.cwd()), root)
     kind = 'format'
     assert.equal(process.argv.length, 3)
-    const retry = process.argv[2] === '--replay'
-    const prior: { module: string; member?: string; args: unknown[] }[] = JSON.parse(replayJSON)
-    const input = retry ? prior : JSON.parse(process.argv[2])
+    const arg = process.argv[2]
+    assert.ok(Buffer.byteLength(arg) <= 65536, '断言参数超过 65536 字节')
+    const retry = arg === '--replay'
+    type Spec = { module: string; member?: string; args: unknown[] }
+    const groups: (Spec | Spec[])[] = JSON.parse(replayJSON)
+    assert.ok(groups.length <= 16 && groups.every(group =>
+      (!Array.isArray(group) || (group.length > 0 && group.length <= 16)) &&
+      Buffer.byteLength(JSON.stringify(group)) <= 32768), '历史失败序列无效或超限')
+    const covered = new Set<string>()
+    if (retry && groups.length > 1) {
+      // Each original invocation had its own CJS cache and process state.
+      // A single external --replay receipt covers all groups. Use stdin so
+      // archived data never needs shell escaping or a second argv limit.
+      const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
+      const deadline = Date.now() + 55000
+      for (const group of groups) {
+        const params = [root, modules, tokens, JSON.stringify([group]), targets, offset]
+        const timeout = deadline - Date.now()
+        if (timeout <= 0) throw Error('重放超时')
+        const child = spawnSync(process.execPath, ['-', '--replay'], {
+          input: "'use strict'\n;(" + runProbe.toString() + ')(...' + JSON.stringify(params) + ')\n',
+          shell: false, windowsHide: true, encoding: 'utf8', maxBuffer: 131072, timeout, killSignal: 'SIGKILL',
+        })
+        const lines = child.stdout?.split(/\r?\n/) ?? []
+        if (child.error || child.status !== 0 || child.signal || !lines.includes(tokens[1])) {
+          process.stderr.write(child.stderr || '未取得完整重放凭据\n')
+          process.exitCode = 1
+          return
+        }
+        if (tokens[3]) for (const line of lines) if (line.startsWith(tokens[3] + ' '))
+          for (const id of line.slice(tokens[3].length + 1).split(',')) covered.add(id)
+        offset += Array.isArray(group) ? group.length : 1
+      }
+      process.stdout.write(tokens[1] + '\n')
+      if (covered.size) process.stdout.write(tokens[3] + ' ' + [...covered].join(',') + '\n')
+      return
+    }
+    const prior = groups.flat()
+    // One explicitly tagged JSON argument. Transport decoding never repairs
+    // malformed JSON or turns an encoded value into the replay directive.
+    const input = retry ? prior : JSON.parse(arg.startsWith('uri:') ? decodeURIComponent(arg.slice(4)) : arg)
     const cases = Array.isArray(input) ? input : [input]
     assert.ok(cases.length > 0 && cases.length <= 16)
-    const covered = new Set<string>()
     // Compare the actual input before project code can mutate its arguments.
     // Reordering object keys, changing an expectation or adding unused fields
     // does not produce a new input. Still execute every assertion in the batch.
@@ -43,8 +88,6 @@ async function runProbe(root: string, modules: string[], tokens: string[], repla
       old.module === spec?.module && old.member === spec?.member && isDeepStrictEqual(old.args, spec?.args)))
     for (const spec of cases) {
       ++index
-      digest = '-'
-      original = ''
       kind = 'format'
       const { module: name, args, expect, member, pure, keys: resultKeys } = spec
       assert.ok(Array.isArray(args))
@@ -72,15 +115,16 @@ async function runProbe(root: string, modules: string[], tokens: string[], repla
       // Replay persists JSON, so the exact value handed to user code must
       // survive that round trip. In particular -0 and Infinity do not.
       kind = 'format'
-      original = JSON.stringify(spec)
+      const original = JSON.stringify(spec)
       assert.ok(isDeepStrictEqual(JSON.parse(original), spec), '输入或预期无法无损重放')
       kind = 'module'
       assert.ok(modules.includes(name))
       const modulePath = path.resolve(root, name)
       assert.equal(fs.realpathSync(modulePath), modulePath)
       assert.ok(fs.statSync(modulePath).isFile())
-      // Bind the failure to the actual parsed input before project code can mutate it.
-      digest = createHash('sha256').update(original).digest('hex')
+      // Snapshot each call before project code can mutate its arguments.
+      // Do not retain the unexecuted suffix, even if the input was an array.
+      prefix.push(original)
       kind = 'runtime'
       const api = loadCandidate(modulePath)
       if (member !== undefined) {
@@ -152,7 +196,6 @@ async function runProbe(root: string, modules: string[], tokens: string[], repla
     if (!fresh) {
       kind = 'format'
       index = 0
-      digest = '-'
       throw Error('只有历史失败输入。独立断言须包含至少一个新的模块、导出函数或实参组合。')
     }
     process.stdout.write(tokens[retry ? 1 : 0] + '\n')
@@ -160,12 +203,16 @@ async function runProbe(root: string, modules: string[], tokens: string[], repla
   } catch (error) {
     // Only the verifier gets the bounded diff. The adapter forwards only
     // the recognized category and ordinal from the separate marker line.
-    process.stderr.write('\n' + tokens[2] + ' ' + kind + ' ' + index + ' ' + digest + '\n')
+    const body = prefix.length > 1 ? '[' + prefix.join(',') + ']' : prefix[0]
+    const capture = body && prefix.length === index && ['runtime', 'missing', 'mismatch'].includes(kind)
+    const digest = capture ? createHash('sha256').update(body).digest('hex') : '-'
+    const ordinal = index ? offset + index : 0
+    process.stderr.write('\n' + tokens[2] + ' ' + kind + ' ' + ordinal + ' ' + digest + '\n')
     // Shell launchers can quote, expand or truncate the displayed argv.
-    // Keep a bounded copy of exactly the parsed failing case in the private
+    // Keep a bounded copy of the full failing prefix in the private
     // process stream. It must never become a public work event.
-    if (original && Buffer.byteLength(original) <= 32768 && ['runtime', 'missing', 'mismatch'].includes(kind))
-      process.stderr.write(tokens[2] + ':case ' + Buffer.from(original).toString('base64url') + '\n')
+    if (capture && Buffer.byteLength(body) <= 32768)
+      process.stderr.write(tokens[2] + ':case ' + Buffer.from(body).toString('base64url') + '\n')
     if (error instanceof Error) process.stderr.write(error.message.slice(0, 1200) + '\n')
     process.exitCode = 1
   }
@@ -174,13 +221,20 @@ async function runProbe(root: string, modules: string[], tokens: string[], repla
 // Shell escaping differs across platforms. Only use a decoded JSON case if it
 // exactly matches the fingerprint from the failed process. Never execute argv.
 function failedSample(arg: string, index: number, digest: string, packet?: string) {
-  if (packet) {
-    if (packet.length > 43691 || !/^[a-zA-Z0-9_-]+$/.test(packet)) return
-    const raw = Buffer.from(packet, 'base64url').toString('utf8')
-    if (createHash('sha256').update(raw).digest('hex') !== digest) return
-    try { return JSON.parse(raw) } catch { return }
+  function verified(body: string) {
+    if (Buffer.byteLength(body) > 32768 || createHash('sha256').update(body).digest('hex') !== digest) return
+    const sample = JSON.parse(body)
+    const prefix = Array.isArray(sample) ? sample : [sample]
+    if (prefix.length === index && prefix.every(s => s && typeof s === 'object' && !Array.isArray(s)))
+      return sample
   }
-  if (!arg || arg.length > 32768) return
+  if (packet !== undefined) {
+    if (packet.length > 43691 || !/^[a-zA-Z0-9_-]+$/.test(packet)) return
+    const bytes = Buffer.from(packet, 'base64url')
+    if (bytes.toString('base64url') !== packet) return
+    try { return verified(bytes.toString('utf8')) } catch { return }
+  }
+  if (!arg || Buffer.byteLength(arg) > 65538) return
   const candidates = [arg]
   const inner = arg.slice(1, -1)
   if (arg.startsWith("'") && arg.endsWith("'"))
@@ -189,10 +243,11 @@ function failedSample(arg: string, index: number, digest: string, packet?: strin
     candidates.push(inner, inner.replaceAll('`"', '"'), inner.replaceAll('""', '"'))
   for (const raw of candidates) {
     try {
-      const parsed = JSON.parse(raw)
+      const parsed = JSON.parse(raw.startsWith('uri:') ? decodeURIComponent(raw.slice(4)) : raw)
       const decoded = typeof parsed === 'string' ? JSON.parse(parsed) : parsed
-      const spec = (Array.isArray(decoded) ? decoded : [decoded])[index - 1]
-      if (spec && createHash('sha256').update(JSON.stringify(spec)).digest('hex') === digest) return spec
+      const prefix = (Array.isArray(decoded) ? decoded : [decoded]).slice(0, index)
+      const sample = verified(JSON.stringify(index === 1 ? prefix[0] : prefix))
+      if (sample) return sample
     } catch { /* Ambiguous or non-JSON arguments cannot be replayed. */ }
   }
 }
@@ -204,7 +259,8 @@ export function probeGuide(exact: boolean, relay = false) {
     (relay ? '本次命令将通过本轮本机通道回传执行凭据，须在原只读权限下运行，通道或权限不可用则报告受阻。' : '') +
     '独立边界断言须在项目根目录单独执行所给命令，仅替换 JSON 为自拟反例。module 为交付的 .cjs 相对路径，命名导出加 member，args 为实参数组。expect 按点路径严格断言，空键指完整返回。安全 Number 填数字，BigInt 逐叶填十进制字符串，含 BigInt 的数组或对象须拆为长度和点路径如 rows.0.total，不可整包比较。' +
     '选填 keys 校验全部顶层键。输入可冻结且返回可克隆普通数据的纯函数可加 pure:true，同验输入未改、深冻副本重跑、结果深等且前次结果未改。' +
-    '同进程用例合成 JSON 数组（≤16例），超长或需隔离分批。失败按类别和序号报受阻或定向退回，成功不抵消。勿复述内部路径或标记。\n'
+    "工具支持 JS 时，用 'uri:'+encodeURIComponent(JSON.stringify(cases)).replaceAll(\"'\",'%27') 替换示例单引号内的 JSON，单引号保留。否则沿用原始 JSON。直接执行该条 node 命令，勿预转义双引号、加 --% 或包装命令。重放参数不变。" +
+    '同进程用例合成 JSON 数组（≤16例，原始 JSON ≤32 KiB，编码后参数 ≤64 KiB），超长或需隔离分批。失败按类别和序号报受阻或定向退回，成功不抵消。勿复述内部路径或标记。\n'
 }
 
 export function prepareProbe(
@@ -229,11 +285,12 @@ export function prepareProbe(
   const inner = relay ? file(dir, 'assert-' + randomUUID() + '.cjs') : script
   const modules = allowed.filter((name) => name.endsWith('.cjs') && fs.existsSync(file(root, name)))
   const params = [fs.realpathSync(root), modules, [nonce, rerun, failure, exact], JSON.stringify(replay), targets]
-  save(inner, "'use strict'\n;(" + runProbe.toString() + ')(...' + JSON.stringify(params) + ')\n')
-  if (relay) {
-    try { save(script, proofWrapper(inner)) }
-    catch (error) { fs.rmSync(inner, { force: true }); throw error }
-  }
+  const body = "'use strict'\n;(" + runProbe.toString() + ')(...' + JSON.stringify(params) + ')\n'
+  const files = new Map([[inner, body]])
+  if (relay) files.set(script, proofWrapper(inner))
+  const close = () => { for (const key of files.keys()) fs.rmSync(key, { force: true }) }
+  try { for (const [key, value] of files) save(key, value) }
+  catch (error) { close(); throw error }
   const name = script.replaceAll('\\', '/')
   const quoted = "'" + name.replaceAll("'", "''") + "'"
   const run = 'node ' + quoted + ' '
@@ -247,18 +304,24 @@ export function prepareProbe(
     }
     return undefined
   }
-  const marker = new RegExp('^' + failure + ' (context|format|expectation|module|runtime|missing|mismatch) (\\d{1,2}) (-|[a-f0-9]{64})$')
+  const marker = new RegExp('^' + failure + ' (context|format|expectation|module|runtime|missing|mismatch) (\\d{1,3}) (-|[a-f0-9]{64})$')
   const example = run + '\'{"module":"module.cjs","args":[[]],"expect":{"count":0}}\''
   return {
+    script,
     example,
     instruction: probeGuide(!!exact, relay) + example +
       (replay.length ? '\n首批单独执行以下命令原样重放全部 ' + replay.length +
-        ' 个失败用例，可与互不依赖的查阅及必验命令并行。另行用上面脚本执行新断言，每批至少一个不同于历史失败用例的输入（模块、导出函数或实参不同），仅换预期无效。\n' +
+        ' 组失败用例，可与互不依赖的查阅及必验命令并行。另行用上面脚本执行新断言，每批至少一个不同于历史失败序列中所有输入的组合（模块、导出函数或实参不同），仅换预期无效。\n' +
         run + '--replay' : ''),
     matches(command: string) {
       return argument(command) !== undefined
     },
     completed(ok: boolean, output: unknown, command?: string, relayReplay?: boolean) {
+      if (!intactScripts(files)) {
+        record(false)
+        failed?.({ kind: 'integrity' })
+        return false
+      }
       const lines = typeof output === 'string' ? output.split(/\r?\n/) : []
       const arg = relayReplay === undefined ? command && argument(command) : relayReplay ? '--replay' : ''
       const retry = arg === '--replay' || arg === "'--replay'" || arg === '"--replay"'
@@ -272,12 +335,23 @@ export function prepareProbe(
       record(passed)
       if (!passed && failed) {
         const match = lines.find(l => l.startsWith(failure + ' '))?.match(marker)
-        const index = Number(match?.[2])
+        let index = Number(match?.[2])
         const diag: ProbeDiagnostic = { kind: match?.[1] ?? (ok ? 'receipt' : 'command') }
-        if (index > 0 && index <= 16) {
+        if (retry && index > 0) {
+          // Map the private ordinal back to its original process. If this
+          // attempt failed earlier, keep the entire previous regression.
+          for (const group of replay) {
+            const length = Array.isArray(group) ? group.length : 1
+            if (index <= length) {
+              diag.index = index
+              diag.sample = group
+              break
+            }
+            index -= length
+          }
+        } else if (index > 0 && index <= 16) {
           diag.index = index
-          if (retry && index <= replay.length) diag.sample = replay[index - 1]
-          else if (arg !== undefined && match && ['runtime', 'missing', 'mismatch'].includes(diag.kind))
+          if (arg !== undefined && match && ['runtime', 'missing', 'mismatch'].includes(diag.kind))
             diag.sample = failedSample(arg, index, match[3],
               lines.find(l => l.startsWith(failure + ':case '))?.slice(failure.length + 6))
         }
@@ -289,9 +363,6 @@ export function prepareProbe(
     missingExact: () => missing.size > 0,
     outstanding: () => [...missing.values()],
     exactObserved: () => !!exact && !missing.size,
-    close() {
-      fs.rmSync(script, { force: true })
-      if (relay) fs.rmSync(inner, { force: true })
-    },
+    close,
   }
 }

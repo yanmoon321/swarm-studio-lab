@@ -1,3 +1,4 @@
+import { history } from './studio.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
@@ -51,6 +52,7 @@ const check = z.object({
   name: nonempty, result: z.literal('passed'), note: nonempty, acceptanceIds: z.array(nonempty).optional(),
 })
 const receipt = z.object({
+  publication: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   key: nonempty, run: z.uuid(), jobs: z.array(z.uuid()).min(1), snapshot: nonempty,
   summary: nonempty, checks: z.array(check).min(1), independent: z.boolean(),
 })
@@ -226,13 +228,21 @@ export function cometBuild(r: Repo, change: string, session: string, review?: st
     if (hash(JSON.stringify([r.root, change, current()])) !== key)
       throw Error('Comet 任务已变化，停止写回或回报')
   }
-  function resume(required = false) {
+  async function resume(required = false) {
     if (!fs.existsSync(journal)) {
       if (required) throw Error('缺少本次 Comet 待回报记录，请核对当前任务')
       return false
     }
+    const raw = text(journal)
+    const saved = receipt.parse(JSON.parse(raw))
+    const rows = await history(saved.run, path.basename(r.state))
+    const intent = rows.findLast(e => e.type === 'work' && e.kind === 'review' &&
+      e.name === 'verifier' && e.detail.startsWith('发布意图 · '))
+    if (rows.at(-1)?.type !== 'done' || ((intent || saved.publication) &&
+        (intent?.type !== 'work' || intent.detail !== '发布意图 · ' + saved.publication)))
+      throw Error('Swarm 发布状态待核实，缺少对应的 daemon 完成记录，停止 Comet 回报')
     return locked(r.state, () => {
-      const saved = receipt.parse(JSON.parse(text(journal)))
+      if (text(journal) !== raw) throw Error('Comet 待回报记录已变化')
       if (saved.key !== key || snapshot(r) !== saved.snapshot) throw Error('Comet 待回报版本已变化，请重新核对')
       const settings = config(r)
       for (const id of saved.jobs) {
@@ -268,13 +278,13 @@ export function cometBuild(r: Repo, change: string, session: string, review?: st
     },
     link: (reply: { checks: unknown }, rules: string[]) => linkChecks(task.acceptance, reply, rules),
     save(run: string, jobs: Job[], summary: string, observations: Check[], commands: string[], candidate: string,
-      workers: Assignment[], rules: string[], usedRepair: boolean) {
+      workers: Assignment[], rules: string[], usedRepair: boolean, publication: string) {
       const checks = [
         ...observations,
         ...commands.map(name => ({ name, result: 'passed' as const, note: '本轮集成检查退出码 0' })),
       ].map(c => ({ ...c, note: c.note + ' · 验收目录 ' + candidate + ' · swarm board ' + run }))
       const entry = receipt.parse({
-        key, run, jobs: jobs.map(j => j.id), snapshot: jobs[0].snapshot, summary, checks, independent,
+        publication, key, run, jobs: jobs.map(j => j.id), snapshot: jobs[0].snapshot, summary, checks, independent,
       })
       save(journal, JSON.stringify(entry))
       // The official handoff remains valid if this optional routing hint is

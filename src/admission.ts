@@ -58,7 +58,8 @@ export function assertCurrent(r: Repo, j: Job, allowIndependent = false, receipt
   verifyReferences(r, j)
   if (!j.revision || baseline(r, j.task) !== j.revision)
     throw Error('现场、任务书或分支变化，请重新核对后退回或关闭任务')
-  const { full: now, delivery } = capture(r, allowIndependent && j.delivery ? j.owns : undefined, 'review')
+  const scope = j.directories ? j : j.owns
+  const { full: now, delivery } = capture(r, allowIndependent && j.delivery ? scope : undefined, 'review')
   if (now === j.snapshot) return
   if (!allowIndependent || !accountedFor(r, j, now, delivery, receipts))
     throw Error('现场、任务书或分支变化，请重新核对后退回或关闭任务')

@@ -30,6 +30,17 @@ function resources(name: string) {
   ]
 }
 
+function source(name: string, part: string) {
+  return file(skillsDir, part === 'LICENSE' ? 'LICENSE.pstack' : name + '/' + part)
+}
+
+// Derive the expected tree from the local distribution, never from a project
+// manifest. The installation and the read-only check share a single mapping.
+export function bundledSkills(base: '.agents' | '.claude') {
+  return names.flatMap(name => resources(name).map(part =>
+    [base + '/skills/' + name + '/' + part, source(name, part)] as const))
+}
+
 export function managedSkillDoc(r: Repo, name: string) {
   if (!/^\.(agents|claude)\/skills\/[^/]+\/(SKILL|references\/[^/]+)\.md$/.test(name)) return false
   if (name.includes('/skills/agent-workflow/')) return true
@@ -72,8 +83,7 @@ export function syncSkills(r: Repo, plan: Plan, host: Host, remove = false) {
         if (existing !== undefined && plan.assets[rel]) fs.unlinkSync(dst)
         continue
       }
-      const src = part === 'LICENSE' ? 'LICENSE.pstack' : name + '/' + part
-      const body = text(file(skillsDir, src)).replace(/\r\n/g, '\n')
+      const body = text(source(name, part)).replace(/\r\n/g, '\n')
       if (existing !== body) save(dst, body)
       plan.assets[rel] = hash(body)
     }

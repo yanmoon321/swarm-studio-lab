@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { file, meta, runtimeDir } from './workspace.js'
+import { file, hash, meta, runtimeDir } from './workspace.js'
+import { generatedGuide } from './managed-instructions.js'
+import { bundledSkills } from './skills.js'
 import { sourceView } from './swarm-work.js'
 
 // Git normally inherits the invoking repository's index and object directories
@@ -32,34 +34,90 @@ function git(cwd: string, ...args: string[]) {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(output)
 }
 
+// Optional project bootstrap files are outside the code attachment. Accept
+// only the exact stock guide and complete bundled trees. Reject extra paths,
+// including ignored files or empty directories. Never send their bodies.
+function bootstrap(cwd: string, roots: ('.agents' | '.claude')[]) {
+  const expected = new Map<string, string>([['AGENTS.md', generatedGuide]])
+  for (const root of roots) {
+    for (const [rel, src] of bundledSkills(root)) {
+      const body = fs.readFileSync(src, 'utf8').replace(/\r\n/g, '\n')
+      expected.set(rel, body)
+    }
+  }
+  const dirs = new Set<string>()
+  for (const name of expected.keys()) {
+    for (let dir = path.posix.dirname(name); dir !== '.'; dir = path.posix.dirname(dir)) dirs.add(dir)
+  }
+  const checked: [string, number, string][] = []
+  function visit(name: string): boolean {
+    const target = file(cwd, name)
+    const stat = fs.lstatSync(target)
+    if (dirs.has(name)) {
+      if (!stat.isDirectory()) return false
+      const dir = fs.opendirSync(target)
+      try {
+        for (let item; (item = dir.readSync());) {
+          if (!visit(name + '/' + item.name)) return false
+        }
+      } finally { dir.closeSync() }
+      return true
+    }
+    const content = expected.get(name)
+    if (content === undefined || !stat.isFile() || stat.nlink !== 1 ||
+        stat.size > 2 * Buffer.byteLength(content)) return false
+    const raw = fs.readFileSync(target)
+    const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw)
+    if (body.replace(/\r\n/g, '\n') !== content) return false
+    checked.push([name, stat.mode & 0o111, hash(body)])
+    expected.delete(name)
+    return true
+  }
+  if (!visit('AGENTS.md') || !roots.every(visit) || expected.size) return
+  return checked.sort(([a],[b]) => a < b ? -1 : a === b ? 0 : 1)
+}
+
 // Only an explicitly opted-in, small, clean Git root is sent to the planner.
 // A local config, another document, ignored source or dirty state never becomes
 // an extra attachment. Larger trees retain the usual interactive discovery.
 export function planView(root: string, document: string) {
   function read(cwd: string, merged = false) {
     const names: string[] = []
+    const bundles: ('.agents' | '.claude')[] = []
+    let guide = false
     const dir = fs.opendirSync(cwd)
     try {
       for (let entry; (entry = dir.readSync());) {
         if (entry.name === '.git' || entry.name === document) continue
         if (entry.name === meta && entry.isDirectory()) continue
+        if (entry.name === 'AGENTS.md' && entry.isFile()) {
+          guide = true
+          continue
+        }
+        if ((entry.name === '.agents' || entry.name === '.claude') && entry.isDirectory()) {
+          bundles.push(entry.name)
+          continue
+        }
         if (!entry.isFile() || names.length >= 12) return
         names.push(entry.name)
       }
     } finally { dir.closeSync() }
-    if (!names.length) return
+    if (!names.length || guide !== (bundles.length > 0)) return
+    const extra = guide ? bootstrap(cwd, bundles) : []
+    if (!extra) return
     const status = git(cwd, 'status', '--porcelain=v1', '-z', '--untracked-files=all').split('\0').filter(Boolean)
     if (status.some(line => !merged || !line.startsWith(' M ') || !names.includes(line.slice(3)))) return
     const index = git(cwd, 'ls-files', '-v', '--stage', '-z', '--', '.',
       ':(top,exclude,icase,literal)' + meta).split('\0').filter(Boolean)
     const tracked = new Set(index.flatMap(line => line.match(/^H 100(?:644|755) [0-9a-f]+ 0\t(.+)$/)?.[1] ?? []))
-    if (index.length !== tracked.size || tracked.size !== names.length + 1 ||
+    if (index.length !== tracked.size || tracked.size !== names.length + 1 + extra.length ||
+        !extra.every(([n]) => tracked.has(n)) ||
         !tracked.has(document) || !names.every(n => tracked.has(n))) return
     const view = sourceView(cwd, names.sort(), merged ? 12288 : 4096)
     if (!view) return
     const modes = names.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
-    const version = JSON.stringify([git(cwd, 'rev-parse', '--verify', 'HEAD^{commit}'), index, names, modes])
-    return { view, version, files: names, status }
+    const version = JSON.stringify([git(cwd, 'rev-parse', '--verify', 'HEAD^{commit}'), index, names, modes, extra])
+    return { view, version, files: names, status, guide }
   }
   let initial
   try { initial = read(root) } catch { return }
@@ -67,6 +125,7 @@ export function planView(root: string, document: string) {
   const { version, view, files } = initial
   return {
     view, files,
+    note: initial.guide ? '已核对原装 AGENTS.md 和配套技能，与本机包一致，下文所有清单均排除这些文件。仍须遵循适用的项目指引，按需查阅。' : '',
     check() {
       const now = read(root)
       if (now?.version !== version || now.view !== view) throw Error('规划时的 Git 版本或源文件已变更，请重新规划')

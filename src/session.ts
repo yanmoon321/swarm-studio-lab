@@ -158,7 +158,8 @@ export function hostHook(r: Repo, c: Config | undefined, h: Host, i: any, legacy
           if (job.readOnly) return '此任务只读，请返回核查结果。'
           if (!job.owns?.length) return
           const { paths, external, mixed } = intent
-          if (external || mixed || !paths.length || paths.some((p) => !covers(job.owns!, p)))
+          const scope = job.directories ? job : job.owns
+          if (external || mixed || !paths.length || paths.some((p) => !covers(scope, p)))
             return '写入超出任务书的文件归属，请向主会话报告依赖。'
           return
         }

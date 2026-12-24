@@ -1,15 +1,29 @@
+import fs from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 
 // Only the probe's private markers may cross this channel. The probe checks
 // the actual per-turn nonces and verifies the digest of a failed sample.
-const marker = /^(?:(?:checked|replayed)-[a-f0-9-]{36}|exact-[a-f0-9-]{36}(?: [0-9,:]+)?|failed-[a-f0-9-]{36}(?: (?:context|format|expectation|module|runtime|missing|mismatch) \d{1,2} (?:-|[a-f0-9]{64})|:case [a-zA-Z0-9_-]{1,43691}))$/
+const marker = /^(?:(?:checked|replayed)-[a-f0-9-]{36}|exact-[a-f0-9-]{36}(?: [0-9,:]+)?|failed-[a-f0-9-]{36}(?: (?:context|format|expectation|module|runtime|missing|mismatch) \d{1,3} (?:-|[a-f0-9]{64})|:case [a-zA-Z0-9_-]{1,43691}))$/
 const packet = z.union([
   z.strictObject({ id: z.uuid(), replay: z.boolean() }),
   z.strictObject({ id: z.uuid(), ok: z.boolean(), output: z.string() }),
 ])
 
 export type ProofReceiver = (ok: boolean, output: string, replay: boolean) => void
+
+// Check both layers before consuming a receipt. Never include script source,
+// private assertions or exception details in the public failure.
+export function intactScripts(files: ReadonlyMap<string, string>) {
+  try {
+    for (const [path, body] of files) {
+      const stat = fs.lstatSync(path)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== Buffer.byteLength(body) ||
+          !fs.readFileSync(path).equals(Buffer.from(body))) return false
+    }
+    return true
+  } catch { return false }
+}
 
 export function proofChannel(receive: ProofReceiver) {
   // Null marks a consumed id. Track each launch separately because replay and
@@ -57,12 +71,13 @@ export function proofChannel(receive: ProofReceiver) {
 
 // Serialized into a standalone CJS command run by the read-only verifier.
 // Only this outer process knows the URL. Never load candidate code here.
-async function runProof(script: string, marker: RegExp) {
+async function runProof(script: string, marker: RegExp, checks: boolean, timeout: number) {
   const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
   const { randomUUID } = require('node:crypto') as typeof import('node:crypto')
   const { request } = require('node:http') as typeof import('node:http')
-  const url = process.env.AGENT_WORKFLOW_PROOF_URL
-  delete process.env.AGENT_WORKFLOW_PROOF_URL
+  const url = checks ? process.env.AGENT_WORKFLOW_CHECK_URL : process.env.AGENT_WORKFLOW_PROOF_URL
+  for (const key of ['AGENT_WORKFLOW_SWARM_URL', 'AGENT_WORKFLOW_PROOF_URL', 'AGENT_WORKFLOW_CHECK_URL'])
+    delete process.env[key]
   if (!url || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/proof\/[a-f0-9-]{36}$/.test(url)) throw Error()
   const id = randomUUID()
   // Never inherit a proxy dispatcher or follow a redirect with a private sample.
@@ -78,38 +93,47 @@ async function runProof(script: string, marker: RegExp) {
     }).on('error', reject).end(body)
   })
   const arg = process.argv[2]
-  const replay = arg === '--replay'
+  const replay = !checks && arg === '--replay'
   await post({ replay })
   let ok = false, output = '', detail = ''
   try {
-    if (process.argv.length !== 3 || Buffer.byteLength(arg) > 65536) throw Error()
-    if (!replay) JSON.parse(arg)
-    const child = spawnSync(process.execPath, [script, arg], {
+    if (checks ? process.argv.length !== 2 : process.argv.length !== 3 || Buffer.byteLength(arg) > 65536)
+      throw Error()
+    // Pass the original argument unchanged. Only the inner probe decodes
+    // uri: and parses JSON, exactly as it does for a direct invocation.
+    const child = spawnSync(process.execPath, checks ? [script] : [script, arg], {
       shell: false, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 131072, timeout: 60000, killSignal: 'SIGKILL',
+      maxBuffer: 131072, timeout, killSignal: 'SIGKILL',
     })
     const passed = !child.error && child.status === 0 && !child.signal
     const lines = (passed ? child.stdout : child.stderr)?.split(/\r?\n/) ?? []
-    const receipts = lines.filter(line => marker.test(line))
+    const receipts = lines.filter(line => marker.test(line) && (!checks || line.startsWith('checked-')))
     output = receipts.join('\n')
     ok = passed && !!receipts[0]?.startsWith(replay ? 'replayed-' : 'checked-')
-    if (!passed) {
+    if (checks) {
+      // Check output is for the local reviewer. Only the receipt crosses
+      // the loopback channel, never the command's logs or error text.
+      const visible = (s: string | null) => (s ?? '').split(/\r?\n/).filter(line => !marker.test(line))
+        .join('\n').replaceAll(url, '[redacted]')
+      process.stdout.write(visible(child.stdout))
+      process.stderr.write(visible(child.stderr))
+    } else if (!passed) {
       const label = receipts[0]?.match(/^failed-\S+ (\w+ \d+) /)?.[1] ?? ''
       detail = [label, ...lines.filter(line => !marker.test(line))].join('\n').trim()
         .replaceAll(url, '[redacted]').slice(0, 1200)
     }
   } catch {
-    detail = '参数无效或探针启动失败'
+    detail = checks ? '参数无效或检查启动失败' : '参数无效或探针启动失败'
   }
   await post({ ok, output })
-  if (ok) console.log('独立断言通过')
+  if (ok) console.log(checks ? '必验命令通过' : '独立断言通过')
   else {
-    console.error('独立断言失败', detail)
+    console.error(checks ? '必验命令失败' : '独立断言失败', detail)
     process.exitCode = 1
   }
 }
 
-export function proofWrapper(script: string): string {
+export function proofWrapper(script: string, mode?: 'checks', timeout = 60000): string {
   return "'use strict'\n;(" + runProof.toString() + ')(' + JSON.stringify(script) + ', ' + marker.toString() +
-    ").catch(() => { console.error('独立断言回执失败'); process.exitCode = 1 })\n"
+    ', ' + (mode === 'checks') + ', ' + JSON.stringify(timeout) + ").catch(() => { console.error('验收回执失败'); process.exitCode = 1 })\n"
 }

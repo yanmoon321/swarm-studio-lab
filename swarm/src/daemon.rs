@@ -60,6 +60,10 @@ impl Drop for Session {
 struct Hello {
     #[serde(default)]
     board_cursor: bool,
+    #[serde(default)]
+    publish_guard: bool,
+    #[serde(default)]
+    role_context: Vec<String>,
     root: Option<String>,
     recovery: Option<Recovery>,
     token: String,
@@ -83,6 +87,8 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
         .map_err(|e| e.to_string())?;
     let Hello {
         board_cursor,
+        publish_guard,
+        role_context,
         token: given,
         root,
         recovery,
@@ -98,17 +104,16 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
         || !control::valid_id(&id)
         || store.get(&id).is_some()
         || recovery.as_ref().is_some_and(|r| {
-            !control::valid_id(&r.previous)
-                || !matches!(r.mode, control::Action::Retry | control::Action::Restore)
+            publish_guard
+                || !control::valid_id(&r.previous)
                 || r.board.len() > 128000
                 || config.develop
                 || config.split.is_some()
                 || config.workers.iter().any(|w| !w.files.is_empty())
-                || (r.mode == control::Action::Retry
-                    && (!config.workers.is_empty()
-                        || store
-                            .get(&r.previous)
-                            .is_none_or(|rows| !control::review_started(&rows))))
+                || (r.mode == control::Action::Retry && !config.workers.is_empty())
+                || store
+                    .get(&r.previous)
+                    .is_none_or(|rows| !control::can_recover(&rows, r.mode))
         })
         || !(1..=64).contains(&config.budget)
         || !(1..=6).contains(&config.parallel)
@@ -129,6 +134,8 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
     });
     let mut engine = Swarm {
         board_cursor,
+        publish_guard,
+        role_context,
         preparing_review: None,
         recovery,
         applied: Default::default(),

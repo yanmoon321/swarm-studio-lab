@@ -14,6 +14,10 @@ const block = [
   end,
 ].join('\n')
 
+// The prefetcher accepts only the current standalone file, not an older
+// block or an installation surrounded by project-specific instructions.
+export const generatedGuide = block + '\n'
+
 // SHA-256 of complete, LF-normalized blocks emitted by earlier releases.
 // Freeze legacy output independently of the current session rule. Never replace a user's edited block.
 const generated = new Set([

@@ -55,6 +55,7 @@ const receipt = z.looseObject({
   pid: count,
   attempts: count,
   owns: strings.optional(),
+  directories: strings.optional(),
   args: strings.optional(),
   criteria: strings.optional(),
   allocation: z

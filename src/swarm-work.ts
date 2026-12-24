@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { prepareProbe } from './swarm-probe.js'
-import type { reviewGate } from './swarm-gate.js'
+import type { reviewGate, candidateGate } from './swarm-gate.js'
 import { file } from './workspace.js'
 import type { WorkKind } from '../web/protocol.js'
 
@@ -112,7 +112,8 @@ export function codexStream(
   boundary?: Pick<ReturnType<typeof prepareProbe>, 'matches' | 'completed'>,
   diagnostic?: () => string,
   observe?: (entry: unknown) => void,
-  gate?: Pick<ReturnType<typeof reviewGate>, 'allow' | 'lost'>,
+  gate?: Pick<ReturnType<typeof reviewGate>, 'allow' | 'lost'> & Partial<Pick<ReturnType<typeof candidateGate>, 'candidate'>>,
+  checks?: { matches(cmd: string): boolean; completed(ok: boolean, output: unknown): boolean },
 ) {
   let line = ''
   let skip = false
@@ -129,12 +130,19 @@ export function codexStream(
     const start = entry?.type === 'item.started'
     const item = entry?.item
     if (!item || (!start && entry.type !== 'item.completed')) return
+    if (item.type === 'mcp_tool_call' && item.server === 'aw_swarm' && item.tool === 'swarm_candidate')
+      return gate?.candidate?.(start, item.id, item.status, item.result)
     if (item.type === 'command_execution') {
       if (typeof item.command !== 'string') return gate?.lost()
       const command = invocation(item.command)
       const code = item.exit_code
       const ok = code === 0 && (item.status === undefined || item.status === 'completed')
       if (gate && !gate.allow(start, item.id, command, ok, item.aggregated_output)) return
+      if (checks?.matches(command)) {
+        if (start) return emit({kind:'test', detail:'本轮必验命令'})
+        if (!checks.completed(ok, item.aggregated_output)) emit({kind:'error', detail:'必验命令未取得通过凭据'})
+        return
+      }
       const check = checkName(command)
       const probe = boundary?.matches(command)
       const label = probe ? (/\s['"]?--replay['"]?$/.test(command) ? '失败用例复验' : 'Node 独立断言') : check

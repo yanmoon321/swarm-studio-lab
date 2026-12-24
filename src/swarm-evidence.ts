@@ -105,6 +105,7 @@ export function evidence(goal: string, context?: string) {
     return undefined
   }
   return {
+    required: [...required],
     begin(name: string) {
       if (name === 'verifier') {
         // A fix, user intervention or retry starts a new verification barrier.
@@ -131,7 +132,7 @@ export function evidence(goal: string, context?: string) {
     brief(fullView = false) {
       const notes: string[] = [
         (fullView ? '独立逐行审查所附完整对照，缺失或可疑处补查。' : '首批并查范围、完整差异和测试。') +
-        '合并项目根目录逐条单独执行必验命令，保留退出码，不拼接。依赖按序。',
+        '在合并项目根目录执行下列检查，保留退出码。依赖按序。',
       ]
       if (required.size) notes.push('本轮必验命令 ' + [...required].join('、'))
       notes.push(

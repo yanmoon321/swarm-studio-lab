@@ -1,3 +1,4 @@
+import { scopeMatcher, type Scope } from './scope.js'
 import * as path from 'node:path'
 import { file, repo, type Repo } from './workspace.js'
 
@@ -25,10 +26,10 @@ export function checkParallel(r: Repo, args: string[]) {
 export function ownership(r: Repo, paths: string[]) {
   return [...new Set(paths.map((item) => literal(r, item)))]
 }
-const canonical = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name)
-export function covers(scope: string[], name: string) {
-  return scope.some((p) => (canonical(name) + '/').startsWith(canonical(p) + '/'))
+export function covers(scope: Scope | string[], name: string) {
+  return scopeMatcher(scope)(name)
 }
+
 export function disjoint(left: string[], right: string[]) {
   for (const a of left)
     for (const b of right)
