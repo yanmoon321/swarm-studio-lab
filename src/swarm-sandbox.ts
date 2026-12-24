@@ -10,9 +10,9 @@ type Result = { code: number; stdout: string; stderr: string; trimmed: boolean; 
 export const sandboxPolicy = '受控验收策略 · bwrap-v1'
 export const profilePolicy = '受控验收扩展 · '
 export function sandboxProfile(dir: string, deps: NodeDependencies | undefined, probe: string | undefined, tools?:string,
-  entries?: {names:string[];digest:string}) {
+  entries?: {names:string[];digest:string}, contracts = false) {
   if (!deps && !probe) return
-  const data = JSON.stringify({version:1, deps:deps?.fingerprint, probe, tools, ...(entries ? {entries} : {})})
+  const data = JSON.stringify({version:1, deps:deps?.fingerprint, probe, tools, ...(entries ? {entries} : {}), ...(contracts ? {contracts:true} : {})})
   save(file(dir, 'sandbox-profile'), data)
   return profilePolicy + hash(data).slice(0,32)
 }
@@ -35,9 +35,10 @@ export function restoreProfile(dir: string, events: string[]) {
          !p.entries.names.length || p.entries.names.length > 6 ||
          !p.entries.names.every((s:unknown) => typeof s === 'string' && s.length <= 240) ||
          typeof p.entries.digest !== 'string' || !/^[a-f0-9]{64}$/.test(p.entries.digest))) ||
+      (p.contracts !== undefined && (p.contracts !== true || p.tools !== 'all')) ||
       (!p.deps && !p.probe)) throw Error('无法恢复沙箱扩展策略')
   return {deps:p.deps as string | undefined, probe:p.probe as string | undefined, ...(p.tools ? {tools:p.tools as string} : {}),
-    ...(p.entries ? {entries:p.entries as {names:string[];digest:string}} : {})}
+    ...(p.contracts ? {contracts:true} : {}), ...(p.entries ? {entries:p.entries as {names:string[];digest:string}} : {})}
 }
 export function restoreSandbox(dir: string, recorded: boolean) {
   const name = file(dir,'sandbox-checks')

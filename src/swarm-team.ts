@@ -75,3 +75,39 @@ export function directPlan(scope: string[], document: string, inventory: string)
     workers:[{name:'author', task:'按共享需求完整实现所有授权文件，逐项自测并核对交付范围。集成必验由运行时执行。',files:[...scope]}],
   }
 }
+
+// Without an explicit workload estimate the coordinator retains the plan.
+// A hint can schedule only the caller's exact file set. It never supplies a
+// task, executable, acceptance threshold, provider or permission.
+type EffortHint = { file:string; lines:number; independent:boolean }
+export function interfacePlan(scope:readonly string[], estimates:readonly EffortHint[],
+  mode: Writers, requirePeers:boolean, capacity:number) {
+  if (mode === 'open' || requirePeers || scope.length < 1 || scope.length > 5 ||
+      estimates.length !== scope.length || new Set(scope).size !== scope.length ||
+      scope.some(name => !estimates.some(e=>e.file===name) || name.length>172) ||
+      estimates.some(e => !e.independent || !Number.isSafeInteger(e.lines) || e.lines<1 || e.lines>100000)) return
+  const sorted = [...estimates].sort((a,b)=>b.lines-a.lines)
+  const total = sorted.reduce((n,e)=>n+e.lines,0)
+  // Conservative region for independently testable work, not a universal
+  // cost crossover. Avoid paying for additional writers around a single
+  // dominant file. Reserve one slot for an overlapping independent reviewer.
+  const slots = Math.min(4,scope.length,Math.max(1,capacity-1))
+  const count = mode === 'auto'
+    ? total < 800 || sorted[0].lines*2>total ? 1 : Math.min(slots,Math.floor(total/200))
+    : mode
+  if (!Number.isInteger(count) || count < 1 || count > scope.length) return
+  const bins = Array.from({length:count},()=>({lines:0,files:[] as string[]}))
+  for (const row of sorted) {
+    const bin = bins.reduce((a,b)=>a.lines<=b.lines?a:b)
+    bin.lines += row.lines
+    bin.files.push(row.file)
+  }
+  const workers = bins.map(({files},i)=>({
+    name:count === 1 ? 'author' : 'author'+(i+1),
+    task:'按原文完整实现所分模块的全部基础与扩展要求，核对公共规则和外部调用关系，实测公开契约并补测边界。集成必验由运行时执行。',
+    files,
+  }))
+  const criteria = scope.map(name=>'逐项落实 '+name+' 的全部接口、基础与扩展要求，包括异常与边界，独立核对实测输入和对应结果')
+  criteria.push('按原文核对跨模块与公共要求、集成行为、交付范围及复杂度，未写在接口示例中的要求同样必须满足')
+  return {workers,constraints:constraints(criteria)}
+}

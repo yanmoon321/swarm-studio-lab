@@ -115,6 +115,7 @@ if (profile?.deps) args.push('--node-deps')
 if (profile?.probe) args.push('--probe',profile.probe)
 if (profile?.tools) args.push('--isolated-tools',profile.tools)
 for (const entry of profile?.entries?.names ?? []) args.push('--probe-entry',entry)
+if (profile?.contracts) args.push('--typed-contracts')
 const probeGroups = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) =>
   p.endsWith('.cjs') || (profile?.probe && probeModule(p,profile.probe))) ? [e.files] : [])
 // A targeted revision still needs the original cross-module probe on retry.

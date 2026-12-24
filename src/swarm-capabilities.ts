@@ -6,6 +6,7 @@ import { generatedGuide } from './managed-instructions.js'
 import { file, save } from './workspace.js'
 import { intents } from './swarm-mail.js'
 import { sandboxRun } from './swarm-sandbox.js'
+import { caseBuilder } from './swarm-case-builder.js'
 import { sourcePath, sourceView, safeMessage, type Work } from './swarm-work.js'
 import type { Capability } from './swarm-isolated.js'
 
@@ -23,7 +24,11 @@ type Grants = {
   received?: (names: readonly string[]) => void
   inspect?: (index: number) => string
   prepareCases?: boolean
+  deriveCases?: boolean
   modules?: string[]
+  tested?: (rows:[string,string][],ok:boolean,examples:boolean) => void
+  overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
+  examples?: (root:string, signal:AbortSignal) => Promise<{passed:boolean}>
   draft?: {
     run: (signal: AbortSignal) => Promise<unknown>
     invalidate: () => void
@@ -171,14 +176,40 @@ export function capabilities(g: Grants) {
     pure: z.boolean().optional(),
     ...(g.language === 'python' ? { raises: z.boolean().optional() } : {}),
   })
-  // Never run an early plan, share it with the developer, or accept it as
+  // Never run an early plan on the candidate, share it with the developer, or accept it as
   // evidence. The verifier receives the full merge before a separate assertion
   // call can consume this private, ordered batch. Do not silently drop cases.
   const batch = z.array(spec).min(1).max(16)
   let pendingBatch: string | undefined
+  if (g.deriveCases && (!g.prepareCases || g.owns?.length || g.mailbox))
+    throw Error('仅预备独立验收可计算用例')
   if (g.prepareCases) {
     if (!g.assert || !g.candidate || !g.early || !g.checkRead) throw Error('缺少预备验收通道')
-    tools.push(capability('swarm_candidate',
+    if (g.deriveCases) {
+      const builder = caseBuilder(g.privateDir,g.language,value=>{
+        const parsed=batch.safeParse(value)
+        if(!parsed.success || !isDeepStrictEqual(parsed.data,value) ||
+            parsed.data.some(row=>!Object.keys(row.expect).length)) return
+        return JSON.stringify(parsed.data)
+      })
+      tools.push(capability('derive_cases',
+        'Before receiving the merge, define cases as an array in an empty offline '+
+          (g.language==='python'?'Python 3':'Node ESM')+
+          ' sandbox. Calculate expectations independently using code. No output, files or project imports. Success freezes this batch. No tests run here.',
+        z.strictObject({program:string.min(1).max(32768)}),async ({program},signal)=>{
+          const result=await builder.derive(program,signal)
+          const status=JSON.parse(result)
+          if (status.ready) work({kind:'run',detail:'已冻结独立反例 · '+status.count+' 例'})
+          return result
+        }))
+      tools.push(capability('swarm_candidate',
+        'After derive_cases returns ready:true, wait for the complete candidate. After review, run the frozen batch with swarm_assert({}).',
+        z.strictObject({}),(_,signal)=>{
+          if (pendingBatch !== undefined) throw Error('不可重复领取候选')
+          pendingBatch=builder.sealed()
+          return channel(g.candidate!, 'swarm_candidate', {}, signal)
+        }))
+    } else tools.push(capability('swarm_candidate',
       'Submit independent cases before seeing the merge. Wait for the full candidate. After review call swarm_assert with empty arguments to execute this batch.',
       z.strictObject({ cases:batch }), ({cases},signal) => {
         const json = JSON.stringify(cases)
@@ -238,6 +269,8 @@ export function capabilities(g: Grants) {
     granted = new Set(g.owns ?? [])
   if ([...granted].some((n) => !selected.has(n)) || selected.size > 12 || !selected.size)
     throw Error('缺少可复核的已授权源码视图')
+  if ((g.overlay || g.examples) && (!granted.size || g.assert || g.early))
+    throw Error('仅开发者可使用上游快照或公开接口自测')
   const retrieve = (names: string[]) => {
     g.checkRead?.()
     if (!names.length || names.some((n) => !selected.has(n))) throw Error('仅可读取授权源码')
@@ -248,13 +281,19 @@ export function capabilities(g: Grants) {
   tools.push(
     capability(
       'read_source',
-      'Read selected sources. Empty files lists available paths.',
+      'Read selected sources. Empty files lists available paths.' +
+        (g.overlay ? ' Includes committed peer snapshots. Empty list also shows current mounts.' : ''),
       z.strictObject({ files: z.array(string).max(12) }),
       async ({ files }) => {
         g.checkRead?.()
         work({ kind: 'read', detail: '查阅已选源码' })
-        if (!files.length) return JSON.stringify([...selected])
-        const payload = JSON.stringify(retrieve(files))
+        if (!files.length) {
+          if (!g.overlay) return JSON.stringify([...selected])
+          const {mounts} = g.overlay([...selected].map(n => [n,'']))
+          return JSON.stringify({files:[...selected],mounts})
+        }
+        const current = retrieve(files)
+        const payload = JSON.stringify(g.overlay?.(current).rows ?? current)
         g.received?.(files)
         return payload
       },
@@ -323,6 +362,7 @@ export function capabilities(g: Grants) {
       (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
         ' script on the selected source snapshot only. Offline, read-only, no installed packages, cwd /work. This does not replace independent checks.' +
         ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.' +
+        (g.examples ? ' Pass {} to run typed examples for your assigned modules.' : '') +
         (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),
       z.strictObject({ script: source.optional(), reuse: z.boolean().optional(),
         before: source.optional(), after: string.max(32768).optional() }),
@@ -339,35 +379,62 @@ export function capabilities(g: Grants) {
             script = source.parse(script.replace(before,() => after!))
           }
         } else if (before !== undefined || after !== undefined) throw Error('仅复跑时允许局部更正')
-        if (script === undefined) {
+        if (script === undefined && !g.examples) {
           const pending = g.draft?.wait?.()
           if (!pending) throw Error('还没有需要等待的写后检查')
           return JSON.stringify({ publicTests:await pending })
         }
-        const rows = retrieve([...selected])
+        const current = retrieve([...selected])
+        const {rows,mounts} = g.overlay?.(current) ?? {rows:current,mounts:undefined}
         const snapshot = fs.mkdtempSync(path.join(g.privateDir, 'unit-'))
         testing = true
         try {
           for (const [name, body] of rows) save(file(snapshot, name), body)
+          if (mounts?.length) work({ kind:'read', detail:'自测只读挂载已完成上游 · ' + mounts.length + ' 位' })
+          if (script === undefined) {
+            work({kind:'test',detail:'作者自测 · 公开接口'})
+            const examples = await g.examples!(snapshot,signal)
+            g.tested?.(rows,examples.passed,true)
+            if (!examples.passed) g.draft?.invalidate()
+            work({kind:examples.passed?'result':'error', detail:'公开接口 · ' + (examples.passed?'通过':'未通过')})
+            return JSON.stringify({examples,mounts,publicTests:await g.draft?.wait?.()})
+          }
           work({ kind: 'test', detail: '作者自测 · 只读无网沙箱' })
           const command = python
             ? ['python3', '-B', '-S', '-']
             : ['node', '--permission', '--allow-fs-read=/work', '--no-warnings', '--input-type=module', '-']
-          const result = await sandboxRun(snapshot, command, 30000, signal, script, 4096)
+          // Always re-establish current evidence after a failed supplemental
+          // check. The two independent sandboxes see the same frozen files.
+          const [scriptRun,contractRun]=await Promise.allSettled([
+            sandboxRun(snapshot, command, 30000, signal, script, 4096),
+            g.examples?.(snapshot,signal),
+          ])
+          if (scriptRun.status==='rejected') throw scriptRun.reason
+          if (contractRun.status==='rejected') throw contractRun.reason
+          signal.throwIfAborted()
+          const result=scriptRun.value, examples=contractRun.value
+          const ok=result.code===0 && (!g.examples || examples?.passed===true)
           lastScript = script
-          if (result.code) g.draft?.invalidate()
+          g.tested?.(rows,ok,!!examples)
+          if (!ok) g.draft?.invalidate()
+          if (examples) work({kind:examples.passed?'result':'error',detail:'公开接口复核 · '+(examples.passed?'通过':'未通过')})
           work({
             kind: result.code ? 'error' : 'result',
             detail: '作者自测 · 退出码 ' + result.code + ' · ' + result.ms + ' ms',
           })
           return JSON.stringify({
-            code: result.code,
+            code: result.code, examples,
             stdout: safeMessage(result.stdout),
             stderr: safeMessage(result.stderr),
             trimmed: result.trimmed,
             ...(result.code ? {rerun:'reuse:true'} : {}),
+            mounts,
             publicTests: await g.draft?.wait?.(),
           })
+        } catch (err) {
+          g.tested?.([],false,false)
+          g.draft?.invalidate()
+          throw err
         } finally {
           testing = false
           if (path.dirname(snapshot) === g.privateDir && fs.realpathSync.native(snapshot) === snapshot)

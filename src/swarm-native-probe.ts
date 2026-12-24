@@ -79,7 +79,8 @@ function readValue(pair: unknown, exact: boolean) {
 export function nativeProbe(root: string, allowed: string[], targets: IntegerTarget[], archive: unknown[],
   report: (pass: boolean, error?: ProbeDiagnostic) => void, deadlineMs: number, parent: AbortSignal,
   dependencies?: NodeDependencies, language = 'node',
-  options:{entries?:readonly {module:string;member:string;tuple:boolean}[]} = {}) {
+  options:{publicInputs?:readonly Pick<Spec,'module'|'member'|'args'>[]; jsonOnly?:boolean;
+    entries?:readonly {module:string;member:string;tuple:boolean}[]} = {}) {
   if (language !== 'node' && language !== 'python') throw Error('不支持的独立断言语言')
   const python = language === 'python'
   if (python && targets.length) throw Error('Python 模块不能替代 JavaScript 精确整数验收')
@@ -99,7 +100,8 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
   // Private to this verifier. A successful batch can be inspected without
   // executing it twice, affecting freshness, or trusting a remembered input.
   const receipts: string[] = []
-  const prior = archive.flat() as Spec[]
+  // Public examples may be run again, never the sole "fresh" evidence.
+  const prior = [...archive.flat() as Spec[], ...(options.publicInputs ?? [])]
   let count = 0
   const stop = new AbortController()
   let active = false, closed = false, replayed = !archive.length, attempts = 0
@@ -147,6 +149,7 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
             const b = t.paths.indexOf(key)
             return t.module === spec.module && t.member === spec.member && b >= 0 ? [{a,b}] : []
           })
+          if (options.jsonOnly && row.result[j]?.[0] !== (python ? 'python' : 'json')) return fail('mismatch',i)
           let actual
           try { actual = python ? pythonValue(row.result[j]) : readValue(row.result[j], !!slots.length) }
           catch { return fail(python ? 'mismatch' : 'receipt',i) }
