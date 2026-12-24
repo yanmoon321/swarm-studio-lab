@@ -258,7 +258,8 @@ export function probeGuide(exact: boolean, relay = false, native?: string) {
     '绝对值超过 9007199254740991 一律从原始 BigInt 传十进制字符串，即使偶数恰能表示。发现非安全整数 Number 必须重算，禁直接转串。' : '') +
     (relay ? '本次命令将通过本轮本机通道回传执行凭据，须在原只读权限下运行，通道或权限不可用则报告受阻。' : '') +
     (native ?? '独立边界断言须在项目根目录单独执行所给命令，仅替换 JSON 为自拟反例。') +
-    'module 为交付的 .cjs 相对路径，命名导出加 member，args 为实参数组。expect 按点路径严格断言，空键指完整返回。安全 Number 填数字，BigInt 逐叶填十进制字符串，含 BigInt 的数组或对象须拆为长度和点路径如 rows.0.total，不可整包比较。' +
+    (native ? 'module 为交付可直接加载的 JS 或 TS 模块相对路径，' : 'module 为交付的 .cjs 相对路径，') +
+    '命名导出加 member，args 为实参数组。expect 按点路径严格断言，空键指完整返回。安全 Number 填数字，BigInt 逐叶填十进制字符串，含 BigInt 的数组或对象须拆为长度和点路径如 rows.0.total，不可整包比较。' +
     '选填 keys 校验全部顶层键。输入可冻结且返回可克隆普通数据的纯函数可加 pure:true，同验输入未改、深冻副本重跑、结果深等且前次结果未改。' +
     (native ? '例 {"module":"module.cjs","args":[[]],"expect":{"count":0}}。' :
     "工具支持 JS 时，用 'uri:'+encodeURIComponent(JSON.stringify(cases)).replaceAll(\"'\",'%27') 替换示例单引号内的 JSON，单引号保留。否则沿用原始 JSON。直接执行该条 node 命令，勿预转义双引号、加 --% 或包装命令。重放参数不变。") +

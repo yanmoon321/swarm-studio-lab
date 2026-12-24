@@ -29,12 +29,28 @@ if lib.seccomp_export_bpf(ctx, policy):
 lib.seccomp_release(ctx)
 os.lseek(policy, 0, os.SEEK_SET)
 
-root, millis, *command = sys.argv[1:]
+root, millis, deps, *command = sys.argv[1:]
 if not command or not root.startswith("/") or os.path.realpath(root) != root or root == "/":
     raise ValueError("sandbox arguments")
 # Pin the mount source instead of resolving it again in a child. Only the
 # candidate is visible. /mnt, home directories and daemon sockets are absent.
 tree = os.open(root, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW)
+handles = [tree, policy]
+mounts = []
+if deps != "-":
+    if not deps.endswith("/node_modules") or not os.path.isabs(deps) or os.path.realpath(deps) != deps:
+        raise ValueError("dependency root")
+    packages = os.open(deps, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW)
+    # A sibling mount lets standard ancestor lookup work without adding a
+    # link or mount point to a writer or to the original checkout.
+    mounts.extend(("--ro-bind-fd", str(packages), "/node_modules"))
+    # Vite resolves localhost even when it never opens a socket. Do not
+    # expose host configuration or relax seccomp or network namespaces.
+    hosts = os.memfd_create("hosts")
+    os.write(hosts, b"127.0.0.1 localhost\n::1 localhost\n")
+    os.lseek(hosts, 0, os.SEEK_SET)
+    mounts.extend(("--ro-bind-data", str(hosts), "/etc/hosts"))
+    handles.extend((packages, hosts))
 args = [
     "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-user",
     "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts",
@@ -44,7 +60,7 @@ args = [
     "--ro-bind-try", "/usr/share/nodejs", "/usr/share/nodejs",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
     "--symlink", "usr/lib64", "/lib64",
-    "--ro-bind-fd", str(tree), "/work",
+    "--ro-bind-fd", str(tree), "/work", *mounts,
     "--proc", "/proc", "--dev", "/dev", "--size", "134217728", "--tmpfs", "/tmp",
     "--remount-ro", "/", "--chdir", "/work", "--clearenv",
     "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
@@ -60,7 +76,7 @@ for kind, maximum in ((resource.RLIMIT_CORE, 0), (resource.RLIMIT_NOFILE, 1024),
     resource.setrlimit(kind, (value, value))
 
 # Linux enforces the deadline even if the Windows client disconnects.
-with subprocess.Popen(args + ["--", *command], pass_fds=(tree, policy), env={}) as child:
+with subprocess.Popen(args + ["--", *command], pass_fds=handles, env={}) as child:
     try:
         status = child.wait(timeout=int(millis) / 1000)
     except subprocess.TimeoutExpired:

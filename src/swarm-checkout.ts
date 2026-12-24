@@ -5,11 +5,11 @@ import { pathToFileURL } from 'node:url'
 import { file, hash, meta, runtimeDir } from './workspace.js'
 import { generatedGuide } from './managed-instructions.js'
 import { bundledSkills } from './skills.js'
-import { sourceView } from './swarm-work.js'
+import { sourcePath, sourceView } from './swarm-work.js'
 
 // Git normally inherits the invoking repository's index and object directories
 // when launched from a hook. No such paths should reach an isolated checkout.
-function git(cwd: string, ...args: string[]) {
+export function git(cwd: string, ...args: string[]) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
   const output = execFileSync(
     'git',
@@ -77,11 +77,51 @@ function bootstrap(cwd: string, roots: ('.agents' | '.claude')[]) {
   return checked.sort(([a],[b]) => a < b ? -1 : a === b ? 0 : 1)
 }
 
+// In a nested tree select a bounded set from the *tracked* index only.
+// A path match influences context, never write scope. A large project with
+// no unambiguous file references falls back to interactive discovery.
+function mappedView(cwd: string, document: string, hints: string, merged: boolean) {
+  const index = git(cwd, 'ls-files', '-v', '--stage', '-z', '--', '.',
+    ':(top,exclude,icase,literal)' + meta).split('\0').filter(Boolean)
+  if (index.length > 50000) return
+  const tracked = new Set<string>()
+  const names: string[] = []
+  const counts = new Map<string,number>()
+  for (const entry of index) {
+    const name = entry.match(/^H 100(?:644|755) [0-9a-f]+ 0\t(.+)$/)?.[1]
+    if (!name || tracked.has(name.toLowerCase())) return
+    tracked.add(name.toLowerCase())
+    if (name !== document && sourcePath(name) && !/(?:^|\/)(?:node_modules|vendor|dist|target)\//i.test(name)) {
+      names.push(name)
+      const key = path.posix.basename(name)
+      counts.set(key,(counts.get(key) ?? 0) + 1)
+    }
+  }
+  if (!tracked.has(document.toLowerCase()) || !names.length) return
+  const mentioned = names.filter(n => {
+    const base = path.posix.basename(n)
+    return hints.includes(n) || (counts.get(base) === 1 && hints.includes(base))
+  })
+  const status = git(cwd,'status','--porcelain=v1','-z','--untracked-files=all').split('\0').filter(Boolean)
+  const limit = merged ? 24576 : 8192
+  let files = names.length <= 12 ? names : mentioned
+  let view = sourceView(cwd, files, limit)
+  if (!view && files !== mentioned) {
+    files = mentioned
+    view = sourceView(cwd,files,limit)
+  }
+  if (!view || status.some(line => !merged || !line.startsWith(' M ') || !files.includes(line.slice(3)))) return
+  const modes = files.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
+  const version = JSON.stringify([git(cwd,'rev-parse','--verify','HEAD^{commit}'),hash(index.join('\0')),files,modes])
+  return {view,version,files,status,guide:false, eligible:names.length}
+}
+
 // Only an explicitly opted-in, small, clean Git root is sent to the planner.
 // A local config, another document, ignored source or dirty state never becomes
 // an extra attachment. Larger trees retain the usual interactive discovery.
-export function planView(root: string, document: string) {
+export function planView(root: string, document: string, mapHints?: string) {
   function read(cwd: string, merged = false) {
+    if (mapHints !== undefined) return mappedView(cwd,document,mapHints,merged)
     const names: string[] = []
     const bundles: ('.agents' | '.claude')[] = []
     let guide = false
@@ -117,7 +157,7 @@ export function planView(root: string, document: string) {
     if (!view) return
     const modes = names.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
     const version = JSON.stringify([git(cwd, 'rev-parse', '--verify', 'HEAD^{commit}'), index, names, modes, extra])
-    return { view, version, files: names, status, guide }
+    return { view, version, files: names, status, guide, eligible:names.length }
   }
   let initial
   try { initial = read(root) } catch { return }
@@ -125,7 +165,9 @@ export function planView(root: string, document: string) {
   const { version, view, files } = initial
   return {
     view, files,
-    note: initial.guide ? '已核对原装 AGENTS.md 和配套技能，与本机包一致，下文所有清单均排除这些文件。仍须遵循适用的项目指引，按需查阅。' : '',
+    note: mapHints !== undefined
+      ? '仅列出已跟踪源码中 ' + files.length + '/' + initial.eligible + ' 个符合筛选条件的文件。不含配置、项目指引及忽略项，仍须遵循项目指引，缺失处自行补查。'
+      : initial.guide ? '已核对原装 AGENTS.md 和配套技能，与本机包一致，下文所有清单均排除这些文件。仍须遵循适用的项目指引，按需查阅。' : '',
     check() {
       const now = read(root)
       if (now?.version !== version || now.view !== view) throw Error('规划时的 Git 版本或源文件已变更，请重新规划')
@@ -148,7 +190,7 @@ export function planView(root: string, document: string) {
         // interactive inspection. Never silently omit any of them.
         if (changed.length !== now.status.length || changed.some(([n]) => !now.status.includes(' M ' + n))) return
         const data = JSON.stringify({ changed, unchanged })
-        if (Buffer.byteLength(data) > 12288) return
+        if (Buffer.byteLength(data) > (mapHints !== undefined ? 24576 : 12288)) return
         return data
       } catch { return }
     },

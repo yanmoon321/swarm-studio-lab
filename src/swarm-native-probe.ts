@@ -4,11 +4,16 @@ import path from 'node:path'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { templates } from './workspace.js'
 import { sandboxRun } from './swarm-sandbox.js'
+import type { NodeDependencies } from './swarm-deps.js'
 import type { IntegerTarget, ProbeDiagnostic } from './swarm-probe.js'
 import { safeMessage, safeRelativePath } from './swarm-work.js'
 
 type Spec = {module: string; member?: string; args: unknown[]; expect: Record<string,unknown>; keys?: string[]; pure?: boolean}
 type Row = { keys: unknown; result: [string,string][] }
+
+export function jsModule(name: string) {
+  return /\.[cm]?[jt]s$/.test(name) && !/\.d\.[cm]?ts$/.test(name) && safeRelativePath(name)
+}
 
 function valid(item: Spec, modules: Set<string>, exact: boolean) {
   if (!item || typeof item !== 'object' || Array.isArray(item) || !Array.isArray(item.args) ||
@@ -42,8 +47,9 @@ function readValue(pair: unknown, exact: boolean) {
 // Only this process can compare observations, admit a batch, or persist
 // the exact original failure prefix. Guest stdout is always untrusted.
 export function nativeProbe(root: string, allowed: string[], targets: IntegerTarget[], archive: unknown[],
-  report: (pass: boolean, error?: ProbeDiagnostic) => void, deadlineMs: number, parent: AbortSignal) {
-  const modules = new Set(allowed.filter(p => p.endsWith('.cjs') && safeRelativePath(p)))
+  report: (pass: boolean, error?: ProbeDiagnostic) => void, deadlineMs: number, parent: AbortSignal,
+  dependencies?: NodeDependencies) {
+  const modules = new Set(allowed.filter(jsModule))
   const guest = fs.readFileSync(path.join(templates,'swarm-guest.cjs'),'utf8')
   const missing = new Map<string,string>()
   targets.forEach(({module, member, paths}, i) => {
@@ -78,8 +84,9 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
     const calls = cases.map(({module:name,member,args,expect,pure,keys}) =>
       ({ name, member, args, fields:Object.keys(expect), pure, shape:!!keys }))
     const res = await sandboxRun(root, ['node','--permission','--allow-fs-read=/work','--no-warnings',
+      ...(dependencies ? ['--allow-fs-read=/node_modules'] : []),
       '--frozen-intrinsics','--max-old-space-size=512','-e', guest], timeout, signal,
-      JSON.stringify({id,calls}), 262144)
+      JSON.stringify({id,calls}), 262144, dependencies)
     signal.throwIfAborted()
     if (res.code || res.trimmed) return fail('command',undefined,'退出码 ' + res.code)
     const covered = new Set<string>()

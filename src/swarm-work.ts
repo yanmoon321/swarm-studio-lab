@@ -70,7 +70,7 @@ export function checkName(command: string): string | undefined {
   const label = [executable, ...words.slice(1)].join(' ')
   if (/^(?:npm test|npm run (?:test|check|lint|build)|(?:pnpm|yarn|bun) (?:run )?(?:test|check|lint|build))$/.test(label))
     return label
-  if (/^(?:node --test|cargo (?:test|check|clippy)|go test \.\/\.\.\.|(?:python3? -m )?pytest|(?:npx )?tsc --noEmit)$/.test(label))
+  if (/^(?:node --test|cargo (?:test|check|clippy)|go test \.\/\.\.\.|(?:python3? -m )?pytest|python3 -m unittest|vitest run|(?:npx )?tsc --noEmit)$/.test(label))
     return label
   return undefined
 }
@@ -285,6 +285,12 @@ export function safeRelativePath(rel: string) {
   )
 }
 
+export function sourcePath(rel: string) {
+  return safeRelativePath(rel) &&
+    /^(?:[\p{L}\p{N}_-]+\/)*[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.(?:[cm]?[jt]sx?|py|rs|go|swift|kt|java|cs|c|cc|cpp|h|hpp|rb|php|vue|svelte|css|html)$/iu.test(rel) &&
+    !/(?:^|[./_-])(?:local|settings|config|credentials?|private|secrets?|env)(?:[./_-]|$)/i.test(rel)
+}
+
 // Keep the exact data used for diffing, confined to one opening prompt.
 // Ineligible, partial or expensive views fall back to ordinary inspection.
 export function sourceView(root: string, files: string[], limit: number,
@@ -293,8 +299,7 @@ export function sourceView(root: string, files: string[], limit: number,
   const data: [string, string][] = []
   for (const name of files) {
     const rel = name.split(path.sep).join('/')
-    if (!safeRelativePath(rel) || !/^(?:[\p{L}\p{N}_-]+\/)*[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.(?:[cm]?[jt]sx?|py|rs|go|swift|kt|java|cs|c|cc|cpp|h|hpp|rb|php|vue|svelte|css|html)$/iu.test(rel)) return
-    if (/(?:^|[./_-])(?:local|settings|config|credentials?|private|secrets?|env)(?:[./_-]|$)/i.test(rel)) return
+    if (!sourcePath(rel)) return
     const value = snapshots ? snapshots.get(rel) : read(root, rel)
     if (typeof value !== 'string' || Buffer.byteLength(value) > limit ||
         /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)) return

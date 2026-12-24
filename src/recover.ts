@@ -7,7 +7,8 @@ import { swarm } from './swarm.js'
 import { collaborationEvidence, sharedRules } from './swarm-review.js'
 import { restoreCases } from './swarm-replay.js'
 import { restoreContext } from './swarm-context.js'
-import { restoreSandbox, sandboxPolicy } from './swarm-sandbox.js'
+import { restoreSandbox, sandboxPolicy, restoreProfile } from './swarm-sandbox.js'
+import { jsModule } from './swarm-native-probe.js'
 import { reviewTurn } from './swarm-isolation.js'
 import type { Entry } from '../web/protocol.js'
 
@@ -108,7 +109,12 @@ const rules = source.flatMap((e) => (e.type === 'post' && sharedRules(e)) || [])
 const recorded = source.some(e => e.type === 'work' && e.name === 'coordinator' &&
   e.kind === 'read' && e.detail === sandboxPolicy)
 if (restoreSandbox(path.join(r.state,'swarm',sourceId), recorded)) args.push('--sandbox-checks')
-const commonJS = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) => p.endsWith('.cjs')) ? [e.files] : [])
+const profile = restoreProfile(path.join(r.state,'swarm',sourceId), source.flatMap(e =>
+  e.type === 'work' && e.name === 'coordinator' && e.kind === 'read' ? [e.detail] : []))
+if (profile?.deps) args.push('--node-deps')
+if (profile?.probe) args.push('--probe',profile.probe)
+const commonJS = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) =>
+  p.endsWith('.cjs') || (profile?.probe === 'node' && jsModule(p))) ? [e.files] : [])
 // A targeted revision still needs the original cross-module probe on retry.
 const scope = path.join(r.state, 'swarm', sourceId, 'probe-scope.json')
 if (fs.existsSync(scope)) {
@@ -131,4 +137,5 @@ const board = [
   ...(note ? ['用户补充 ' + JSON.stringify(note)] : []),
 ].join('\n')
 const context = restoreContext(r.root, path.join(r.state, 'swarm', sourceId), source)
-await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, commonJS, replay, context, candidateTurn })
+await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, commonJS, replay, context, candidateTurn,
+  dependencies:profile?.deps })
