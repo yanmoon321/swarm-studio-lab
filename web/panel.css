@@ -1,0 +1,608 @@
+header {
+  gap: clamp(6px, 1.2vw, 20px);
+  padding-inline: clamp(10px, 1.65vw, 32px);
+  font-size: clamp(12px, 15 * var(--u), 18px);
+}
+.historyToggle {
+  width: 0.68em;
+  margin-top: 0.08em;
+}
+.latest,
+.phase,
+.needs {
+  gap: 4px;
+  font-size: inherit;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.latest {
+  color: #8e5741;
+}
+.latest:hover,
+.readMore:hover,
+.by button:hover,
+.quoteRef:hover,
+.summary:hover,
+.needsList button:hover,
+.control button:hover {
+  color: #aa4705;
+}
+.needs,
+.phase {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+}
+.needs {
+  color: #9d3d08;
+  background: #ffe6cb;
+  padding: 5px 9px;
+  border-radius: 22px;
+}
+.needs:hover {
+  background: #ffdab3;
+}
+.phase.done {
+  color: #49733c;
+}
+.phase.failed,
+.phase.review,
+.state.blocked,
+.commandError,
+.panelFailure,
+.danger,
+.edit [role='alert'] {
+  color: #a43418;
+}
+.history {
+  background: #fff3e3;
+  padding: clamp(10px, 3vw, 48px);
+  scrollbar-width: thin;
+}
+.history button[aria-current] {
+  background: #ffdfbc;
+}
+.history button small {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.history time {
+  font-size: 0.82em;
+}
+.goal,
+.clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.goal {
+  margin-top: 0.4em;
+  color: #744830;
+  font-size: 0.93em;
+  line-height: 1.5;
+  -webkit-line-clamp: 2;
+}
+
+aside {
+  --pad: clamp(12px, 24 * var(--u), 30px);
+  --sub: #89523a;
+  --hot: #a94500;
+  container-type: inline-size;
+  font-size: clamp(14px, 17 * var(--u), 21px);
+  overflow: hidden;
+}
+.chatHead {
+  gap: clamp(5px, 2.6cqw, 16px);
+}
+.heading,
+.text,
+.writeLine textarea {
+  min-width: 0;
+}
+.heading {
+  flex: 1;
+}
+.state,
+.summary span,
+.summary small,
+.quoting span,
+.quoteRef span,
+.diff summary span,
+.control small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.state {
+  margin-top: 0.18em;
+  font-size: 0.86em;
+}
+.state:not(.blocked),
+.summary small,
+.quoting span,
+.quoteRef,
+.route,
+.control small,
+.readMore,
+.summary svg {
+  color: var(--sub);
+}
+.summary,
+.reason,
+.panelFailure,
+.commandError {
+  flex: none;
+  background: #fff3e4;
+  line-height: 1.55;
+  font-size: 0.94em;
+  border-bottom: 1px solid var(--edge);
+  padding: 0.62em var(--pad);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.summary {
+  justify-content: space-between;
+  gap: 8px;
+}
+.summary small {
+  font-size: 0.92em;
+}
+.reason,
+.commandError,
+.panelFailure {
+  max-height: 18%;
+  overflow: auto;
+}
+.reason {
+  background: #ffe8ce;
+  color: #86340b;
+}
+.commandError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--edge);
+  border-bottom: none;
+}
+.diff summary {
+  cursor: pointer;
+}
+.spoken {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.transcript {
+  position: relative;
+  min-height: 0;
+  flex: 1;
+}
+.transcript .messages {
+  height: 100%;
+}
+.messages:focus-visible {
+  outline: 2px solid var(--hot);
+  outline-offset: -3px;
+}
+.messages article:focus {
+  outline: none;
+}
+.messages article:focus .bubble {
+  outline: 2px solid #d47827;
+  outline-offset: 2px;
+}
+.by {
+  gap: clamp(3px, 1.3cqw, 8px);
+}
+.by time {
+  margin-left: auto;
+  font-size: 0.88em;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.by span.targets {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #754532;
+}
+.by:has(.many) {
+  flex-wrap: wrap;
+  padding-bottom: 0.35em;
+}
+.by .targets.many {
+  order: 1;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  white-space: normal;
+}
+.by .intent {
+  color: var(--sub);
+  flex-shrink: 0;
+  font-weight: 400;
+}
+.targets button {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.targets button:hover {
+  text-decoration: underline;
+}
+.by .quoteAction,
+.quoting .tool,
+.commandError .tool {
+  width: 1.75em;
+  height: 1.75em;
+  min-width: 24px;
+  min-height: 24px;
+}
+.by .quoteAction svg,
+.quoting .tool svg,
+.commandError .tool svg {
+  width: 1.16em;
+  height: 1.16em;
+  color: var(--sub);
+}
+.quoteRef,
+.quoting {
+  justify-content: flex-start;
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  font-size: 0.91em;
+  line-height: 1.6;
+}
+.quoteRef {
+  max-width: 100%;
+  margin: 0.2em 0 0.4em;
+  padding-left: 0.5em;
+  border-left: 2px solid var(--edge);
+}
+.quoting {
+  padding-bottom: 0.4em;
+}
+.quoting .tool {
+  margin-left: auto;
+}
+.clamped {
+  -webkit-line-clamp: 9;
+}
+.readMore {
+  margin-top: 0.35em;
+  font-size: 0.82em;
+  gap: 4px;
+}
+.readMore[aria-expanded='true'] svg,
+.diff[open] summary svg:last-child {
+  rotate: 180deg;
+}
+.unread,
+.unreadLine {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4em;
+  font-size: 0.88em;
+  color: var(--hot);
+}
+.unreadLine {
+  margin: 0 0 1em;
+}
+.unreadLine::before,
+.unreadLine::after {
+  content: '';
+  background: var(--edge);
+  height: 1px;
+  flex: 1;
+}
+.unread {
+  position: absolute;
+  bottom: 0.9em;
+  left: 50%;
+  translate: -50% 0;
+  padding: 0.5em 0.9em;
+  border: 1px solid var(--edge);
+  border-radius: 2em;
+  background: var(--cream);
+  box-shadow: 0 4px 14px #8a400b20;
+  white-space: nowrap;
+}
+.unread:hover {
+  background: #ffe8cb;
+}
+
+.composer,
+.recover {
+  padding: 0.78em var(--pad);
+  border-top: 1px solid var(--edge);
+  flex: none;
+}
+.writeLine,
+.edit input,
+.edit textarea,
+.recover textarea {
+  border: 1px solid #ddbba4;
+  border-radius: 0.94em;
+  background: #fffdfa;
+  color: var(--body);
+}
+.writeLine {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.35em;
+  padding: 0.32em 0.36em;
+}
+aside textarea,
+.edit input {
+  display: block;
+  font: inherit;
+  line-height: 1.5;
+  resize: none;
+  width: 100%;
+  padding: 0.6em 0.75em;
+  min-width: 0;
+}
+.writeLine textarea {
+  background: transparent;
+  border: 0;
+  padding: 0.39em 0.48em;
+  font-size: 1.03em;
+  max-height: min(6em, 15dvh);
+  field-sizing: content;
+  outline: none;
+}
+.writeLine:focus-within,
+.edit input:focus-visible,
+.edit textarea:focus-visible,
+.recover textarea:focus-visible {
+  border-color: #c65408;
+  box-shadow: 0 0 0 2px #f8c08b77;
+  outline: none;
+}
+.writeLine textarea::placeholder,
+.recover textarea::placeholder {
+  color: #8d624b;
+}
+.send {
+  width: 2.35em;
+  height: 2.35em;
+  flex: none;
+  border-radius: 50%;
+}
+.send,
+.actions .primary {
+  color: white;
+  background: #b34800;
+}
+.send:hover,
+.actions .primary:hover {
+  background: #963a00;
+}
+.send:disabled,
+.actions .primary:disabled {
+  color: #916145;
+  background: #f4e3d1;
+}
+.send svg {
+  width: 1.36em;
+  height: 1.36em;
+}
+.actions {
+  display: flex;
+  gap: 0.45em;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.actions button {
+  background: #f8e8d6;
+  border-radius: 0.78em;
+  gap: 0.4em;
+  padding: 0.62em 0.8em;
+  font-size: 0.96em;
+}
+.actions button:not(.primary):hover,
+.control > button:hover,
+.needsList button:hover {
+  background: #ffe4c8;
+}
+.actions svg,
+.control svg {
+  width: 1.2em;
+  height: 1.2em;
+}
+.recover form,
+.edit {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85em;
+}
+.recover textarea {
+  max-height: 12dvh;
+}
+.sheet {
+  flex: 1;
+  min-height: 0;
+  padding: var(--pad);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+  line-height: 1.55;
+}
+.edit label {
+  font-weight: 600;
+}
+.edit textarea,
+.edit input {
+  font-weight: 400;
+  margin-top: 0.38em;
+}
+.control > button,
+.needsList button {
+  justify-content: flex-start;
+  gap: 0.68em;
+  padding: 0.85em 0.35em;
+  text-align: left;
+  width: 100%;
+  border-bottom: 1px solid var(--edge);
+}
+.control > button span {
+  flex: none;
+}
+.control small {
+  margin-left: auto;
+}
+.control .actions {
+  margin-top: 1em;
+}
+.needsList strong {
+  display: block;
+}
+.workLog {
+  color: var(--body);
+}
+.route {
+  font-size: 0.92em;
+}
+.assignment,
+.result,
+.workLog li,
+.reason {
+  white-space: pre-wrap;
+}
+.assignment {
+  margin: 0.52em 0 1em;
+}
+.workLog ol {
+  margin: 1em 0 0;
+  padding: 0;
+  list-style: none;
+}
+.workLog li,
+.result {
+  border-top: 1px solid var(--edge);
+  padding: 0.65em 0;
+  font-size: 0.96em;
+}
+.result {
+  color: var(--body);
+}
+.result.error {
+  color: #a43418;
+}
+.fileLine,
+.diff summary {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  padding: 0.4em 0;
+}
+.diff summary::-webkit-details-marker {
+  display: none;
+}
+.diff summary svg:last-child {
+  margin-left: auto;
+}
+.diff pre {
+  background: #fffdfa;
+  font-size: 0.9em;
+  font-family: Consolas, monospace;
+  overflow: auto;
+  margin: 0.3em 0 0.8em;
+  padding: 0.5em 0;
+  max-height: 38dvh;
+}
+.diff pre span {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  padding: 0 0.45em;
+}
+.diff .plus {
+  background: #e3f2d7;
+  color: #305620;
+}
+.diff .minus {
+  background: #ffe3d8;
+  color: #91341d;
+}
+.diff .hunk {
+  color: #725533;
+  background: #f2eddf;
+}
+@container (width < 335px) {
+  .chatHead {
+    padding-inline: 9px;
+    gap: 5px;
+  }
+  .chatHead h1 {
+    font-size: 17px;
+  }
+  .transcript .messages {
+    padding-inline: 12px;
+  }
+  .messages article {
+    gap: 8px;
+  }
+  .messages .by {
+    font-size: 13px;
+  }
+  .messages .by .targets {
+    font-size: 12px;
+  }
+  .messages .by svg {
+    width: 12px;
+  }
+  .actions button {
+    font-size: 13px;
+    padding: 0.64em 0.68em;
+  }
+}
+@container (width < 245px) {
+  .chatHead .face,
+  .messages .author {
+    display: none;
+  }
+  .actions svg {
+    display: none;
+  }
+}
+@media (max-width: 430px) {
+  header .latest {
+    font-size: 11px;
+  }
+  .needs {
+    padding-inline: 6px;
+  }
+  .needs svg,
+  .latest svg {
+    display: none;
+  }
+  .brand {
+    gap: 4px;
+  }
+}
+@media (max-height: 480px) {
+  .chatHead {
+    min-height: 40px;
+    height: 45px;
+  }
+  .composer,
+  .recover {
+    padding-block: 5px;
+  }
+  .summary {
+    padding-block: 4px;
+  }
+  .summary small {
+    display: none;
+  }
+}

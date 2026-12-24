@@ -1,0 +1,51 @@
+{
+  "name": "swarm-studio-lab",
+  "version": "2.4.7",
+  "license": "MIT",
+  "private": true,
+  "description": "Local multi-agent development with a Rust coordinator, CLI adapters and a live React panel",
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=24"
+  },
+  "bin": {
+    "agent-workflow": "dist/cli.js",
+    "comet": "node_modules/@rpamis/comet/bin/comet.js"
+  },
+  "files": [
+    "dist",
+    "templates",
+    "skills",
+    "README.md",
+    "web/dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "build:swarm": "npm run build && node scripts/build-swarm.mjs",
+    "prepare": "npm run build",
+    "build:studio": "node scripts/build-swarm.mjs && npm run build && npm --prefix web run build",
+    "studio": "node scripts/standalone.mjs studio"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.15.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@rpamis/comet": "0.6.0",
+    "jsonc-parser": "3.3.1",
+    "marked": "18.0.11",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "bundleDependencies": [
+    "@agentclientprotocol/sdk",
+    "@modelcontextprotocol/sdk",
+    "@rpamis/comet",
+    "jsonc-parser",
+    "marked",
+    "yaml",
+    "zod"
+  ]
+}

@@ -1,0 +1,396 @@
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import fs from 'node:fs'
+import path from 'node:path'
+import { project, type Projection } from './swarm-projection.js'
+import { checkout } from './swarm-checkout.js'
+import { publish } from './swarm-publish.js'
+import { covers } from './ownership.js'
+import { file, git, hash, save, type Repo } from './workspace.js'
+import { snapshot } from './runtime.js'
+import type { Job } from './jobs.js'
+import type { Entry } from '../web/protocol.js'
+
+function digest(root: string, name: string) {
+  const p = file(root, name)
+  const st = fs.lstatSync(p, { throwIfNoEntry: false })
+  if (!st) return '-'
+  if (!st.isFile() || st.nlink !== 1) throw Error('只支持独立普通文件 ' + name)
+  return fileDigest(p, st.mode)
+}
+function fileDigest(p: string, mode: number) {
+  const hash = createHash('sha256')
+    .update(String(mode & 0o111))
+    .update('\0')
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const chunk = Buffer.allocUnsafe(128 * 1024)
+    let size = 0
+    while ((size = fs.readSync(fd, chunk)) > 0) hash.update(chunk.subarray(0, size))
+  } finally {
+    fs.closeSync(fd)
+  }
+  return hash.digest('hex')
+}
+
+// Each private index starts at the same HEAD. A user may already have both
+// staged and unstaged changes; compare actual files against the initial copy.
+function overlay(root: string, head: string, revision: string, index: string, names: string) {
+  if (
+    index ||
+    revision.trim().replaceAll('\\', '/').replace('\r\n', '\n') !==
+      head + '\n' + path.join(root, '.git').replaceAll('\\', '/')
+  )
+    throw Error('独立工作区提交、索引或 Git 目录已变化')
+  return new Map([...new Set(names.split('\0').filter(Boolean))].map((n) => [n, digest(root, n)]))
+}
+const revisionArgs = ['rev-parse', 'HEAD', '--absolute-git-dir']
+const indexArgs = ['diff', '--cached', '--raw', '-z']
+const fileArgs = ['ls-files', '--modified', '--deleted', '--others', '--exclude-standard', '-z']
+const run = promisify(execFile)
+
+// One read at a time per private repository. Drain all readers before cleanup,
+// even if an earlier member failed. Only the caller writes the candidate.
+async function inspect(root: string, head: string) {
+  const read = async (args: string[]) =>
+    (await run('git', ['-C', root, ...args], {
+      windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    })).stdout
+  return overlay(root, head, await read(revisionArgs), await read(indexArgs), await read(fileArgs))
+}
+function delta(a: Map<string, string>, b: Map<string, string>) {
+  return [...new Set([...a.keys(), ...b.keys()])].filter((n) => a.get(n) !== b.get(n))
+}
+function signature(root: string) {
+  const [oid, ref, extra] = git(root, 'rev-parse', '--revs-only', 'HEAD', '--symbolic-full-name', 'HEAD')
+    .split(/\r?\n/)
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid) || !ref || extra !== undefined)
+    throw Error('无法确认工作区 HEAD 和分支')
+  return oid + ':' + ref
+}
+
+// Traverse the checked seed once per cohort. Each target owns independent
+// regular files, index, objects and refs. FICLONE falls back to copying bytes.
+function duplicate(seed: string, destinations: string[]) {
+  for (const dest of destinations) fs.mkdirSync(dest, { mode: 0o700 })
+  function copy(dir: string, targets: string[]) {
+    for (const name of fs.readdirSync(dir)) {
+      const source = path.join(dir, name)
+      const st = fs.lstatSync(source)
+      if (st.isSymbolicLink()) throw Error('基线目录包含符号链接')
+      if (st.isDirectory()) {
+        const children = targets.map(target => path.join(target, name))
+        for (const child of children) fs.mkdirSync(child, { mode: st.mode & 0o777 })
+        copy(source, children)
+      } else {
+        if (!st.isFile() || st.nlink !== 1) throw Error('基线只支持独立普通文件')
+        for (const target of targets)
+          fs.copyFileSync(source, path.join(target, name), fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+      }
+    }
+  }
+  if (!fs.lstatSync(seed).isDirectory()) throw Error('隔离基线已移动')
+  copy(seed, destinations)
+}
+function treeId(root: string) {
+  const st = fs.lstatSync(root, { bigint: true })
+  if (!st.isDirectory() || st.isSymbolicLink()) throw Error('独立工作区已移动')
+  return [st.dev, st.ino, st.birthtimeNs].join(':')
+}
+
+// A waiting verifier can see this tree before the merge. Pin the whole
+// namespace (even ignored files and empty directories) and the private Git
+// control files before trusting Git in it. inspect() checks worktree content;
+// object packs need only identity and version checks, never a second full read.
+function reviewStamp(root: string) {
+  const hash = createHash('sha256')
+  function visit(p: string, name: string) {
+    const st = fs.lstatSync(p, { bigint: true })
+    if (st.isSymbolicLink() || (!st.isDirectory() && (!st.isFile() || st.nlink !== 1n)))
+      throw Error('预备验收工作区包含链接或特殊文件')
+    hash.update(name).update('\0')
+      .update([st.dev, st.ino, st.birthtimeNs, st.mode, st.size, st.mtimeNs, st.ctimeNs].join(':')).update('\0')
+    if (st.isDirectory()) {
+      for (const child of fs.readdirSync(p).sort())
+        visit(path.join(p, child), name ? name + '/' + child : child)
+    } else if (name.startsWith('.git/') && !name.startsWith('.git/objects/')) {
+      hash.update(fileDigest(p, Number(st.mode)))
+    }
+  }
+  visit(root, '')
+  return hash.digest('hex')
+}
+
+export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string, projection?: Projection) {
+  if (!writers.size) throw Error('缺少开发成员')
+  if (
+    [
+      'GIT_DIR',
+      'GIT_WORK_TREE',
+      'GIT_COMMON_DIR',
+      'GIT_INDEX_FILE',
+      'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+    ].some((k) => process.env[k])
+  )
+    throw Error('请先清除定向到其他仓库的 Git 环境变量')
+  const state = file(r.state, 'swarm/' + batch)
+  const base = file(state, 'private')
+  fs.mkdirSync(base, { mode: 0o700 })
+  const stamp = treeId(base)
+  let branch: string
+  let head: string
+  const locations = new Map<string, string>()
+  let candidate = ''
+  let prepared: string | undefined
+  let turn = 0
+  let submitted = ''
+  const targets = new Map<string, string>()
+  const owners = new Map<string, string>()
+  let accepted = new Map<string, string>()
+  const allocation = () => JSON.stringify([...writers].map(([name, j]) =>
+    [name, j.id, j.task, j.baseline, j.owns, j.directories]))
+  const assigned = allocation()
+  function authorize(name: string, n: string) {
+    const job = writers.get(name)
+    if (!job || !covers(job, n) || /^(?:\.agent-workflow|\.codex|\.agents|\.claude)(?:\/|$)/i.test(n))
+      throw Error('@' + name + ' 修改了未分配的文件 ' + n)
+  }
+  function checkFiles(root: string, job: Job) {
+    // Empty and ignored directories do not appear in Git's change listing.
+    for (const p of job.owns ?? []) {
+      if (job.directories?.includes(p)) continue
+      if (fs.lstatSync(file(root, p), { throwIfNoEntry: false })?.isDirectory())
+        throw Error('未分配的目录不能替代负责文件 ' + p)
+    }
+  }
+  function current(expected?: string) {
+    if (treeId(file(state, 'private')) !== stamp) throw Error('独立目录已被替换')
+    const revision = signature(r.root)
+    if ((expected && revision !== expected) || snapshot(r) !== initial) throw Error('原工作区已变化，停止写回')
+    return revision
+  }
+  function clear() {
+    if (treeId(file(state, 'private')) !== stamp) throw Error('独立目录已被替换')
+    fs.rmSync(base, { recursive: true, force: false, maxRetries: 4, retryDelay: 100 })
+  }
+  // Only restricted authors can operate without a Git checkout. In that
+  // case the untouched full seed becomes C1, without another tree copy.
+  const seed = file(base, projection ? 'candidate-1' : 'initial')
+  let scan: ReturnType<typeof project> | undefined
+  let unmerged: string | undefined
+  let baseline: Map<string, string>
+  try {
+    branch = current()
+    head = branch.split(':')[0]
+    checkout(r.root, seed)
+    baseline = overlay(seed, head, git(seed, ...revisionArgs), git(seed, ...indexArgs), git(seed, ...fileArgs))
+    for (const name of writers.keys()) {
+      const dest = file(base, 'worker-' + locations.size)
+      locations.set(name, dest)
+    }
+    if (projection) {
+      if ([...writers.values()].some(job => !job.owns?.length || job.directories?.length ||
+          job.owns.some(p => !projection.files.includes(p)))) throw Error('作者文件不在投影范围')
+      scan = project(seed, [...locations.values()], projection, digest, treeId)
+      unmerged = reviewStamp(seed)
+    } else duplicate(seed, [...locations.values()])
+    current(branch)
+  } catch (e) {
+    clear()
+    throw e
+  }
+
+  function prepareReview(): string {
+    if (turn || prepared) throw Error('预备验收工作区仅可在首轮准备一次')
+    current(branch)
+    const dest = file(base, 'candidate-1')
+    if (!scan) duplicate(seed, [dest])
+    prepared = unmerged ?? reviewStamp(dest)
+    return dest
+  }
+
+  async function assemble(): Promise<string[] | undefined> {
+    candidate = ''
+    // Invalidate the previous round on disk before any fallible merge work.
+    // Recovery also checks the daemon's turn, even if this write itself failed.
+    // The public "turn" field identifies a completely materialized snapshot.
+    // Older readers may only check that field, without inspecting the tombstone.
+    save(file(state, 'candidate.json'), JSON.stringify({ batch, assemblingTurn: ++turn, assembling: true }))
+    current(branch)
+    const dest = file(base, 'candidate-' + turn)
+    const preview = turn === 1 ? prepared ?? unmerged : undefined
+    prepared = undefined
+    unmerged = undefined
+    if (scan && turn > 1) {
+      // Keep the failed candidate intact. Reconstruct from the same pinned
+      // original, never from a previous turn's (possibly reverted) writes.
+      checkout(r.root, dest)
+      current(branch)
+    }
+    const roots = scan ? [dest] : [seed, ...locations.values()]
+    function checkPreview() {
+      if (treeId(file(state, 'private')) !== stamp || reviewStamp(dest) !== preview)
+        throw Error('预备验收工作区已变化')
+    }
+    if (preview) {
+      checkPreview()
+      if (!scan) roots.push(dest)
+    }
+    const scans = await Promise.allSettled(roots.map((root) => inspect(root, head)))
+    const [originals, ...members] = scans.map((scan) => {
+      if (scan.status === 'rejected') throw scan.reason
+      return scan.value
+    })
+    if (delta(baseline, originals).length) throw Error('隔离基线已修改')
+    if (preview) {
+      // A change while Git was scanning must not become the submitted state.
+      checkPreview()
+      if (!scan && delta(baseline, members.pop()!).length) throw Error('预备验收工作区与基线不符')
+    } else if (!scan) duplicate(seed, [dest])
+    if (scan) for (const src of locations.values()) members.push(scan(src, baseline))
+    targets.clear()
+    owners.clear()
+    if (allocation() !== assigned) throw Error('开发分工已变化')
+    const merged = new Map<string, string>()
+    for (const [i, [name, src]] of [...locations].entries()) {
+      const job = writers.get(name)!
+      const after = members[i]
+      const changed = delta(baseline, after)
+      for (const n of changed) {
+        authorize(name, n)
+        if (targets.has(n)) throw Error('重复修改 ' + n)
+        const original = digest(dest, n)
+        if (original !== digest(r.root, n)) throw Error('源文件已变更或被忽略 ' + n)
+        targets.set(n, original)
+        owners.set(n, name)
+        const value = digest(src, n)
+        if (after.has(n) && after.get(n) !== value) throw Error('合并期间成员文件已变化 ' + n)
+        merged.set(n, value)
+      }
+      checkFiles(src, job)
+      if (changed.length) publish(dest, src, changed, () => {})
+    }
+    current(branch)
+    // Both candidates overlay the same checked seed. Compare *all* delivered
+    // digests in both directions: a deletion or a return to the seed also
+    // changes the result. A failed assembly must never become the reference.
+    const changes = submitted ? delta(accepted, merged) : undefined
+    const next = snapshot({ ...r, root: dest })
+    // A failed run can be inspected again without executing any write in the original.
+    save(file(state, 'candidate.json'), JSON.stringify({ batch, turn, head, submitted: next, tree: treeId(dest) }))
+    submitted = next
+    accepted = merged
+    candidate = dest
+    return changes
+  }
+  function publicationDigest() {
+    if (!candidate) throw Error('尚未生成待验收工作区')
+    if (allocation() !== assigned) throw Error('开发分工已变化')
+    return hash(JSON.stringify({
+      batch, branch, initial, submitted, turn, assigned,
+      changes: [...targets].map(([path, original]) => [owners.get(path), path, original, accepted.get(path)]),
+    }))
+  }
+  // A source selection can never prove which other paths changed. Compare a
+  // fresh full Git view of this exact candidate to the seed and the private
+  // write set. Do not disclose unrelated, ignored or rejected path names.
+  async function publicationScope(root: string, observed: string) {
+    const publication = publicationDigest()
+    if (root !== candidate || submitted !== observed) throw Error('验收范围与当前候选不符')
+    const tree = treeId(root)
+    const after = await inspect(root, head)
+    const names = delta(baseline, after).sort()
+    if (candidate !== root || treeId(root) !== tree || publication !== publicationDigest() ||
+        submitted !== observed || names.length !== targets.size ||
+        names.some(name => !targets.has(name) || digest(root,name) !== accepted.get(name)))
+      throw Error('候选完整变更清单与写回范围不符')
+    return { turn, publication, names }
+  }
+  function apply() {
+    publicationDigest()
+    function unchanged() {
+      current(branch)
+      if (
+        signature(candidate).split(':')[0] !== head ||
+        snapshot({ ...r, root: candidate }) !== submitted
+      )
+        throw Error('合并结果在验收期间已变化')
+      for (const job of writers.values()) {
+        checkFiles(candidate, job)
+        checkFiles(r.root, job)
+      }
+      for (const [n, original] of targets) {
+        authorize(owners.get(n)!, n)
+        if (digest(r.root, n) !== original || digest(candidate, n) !== accepted.get(n))
+          throw Error('待写回文件已变化 ' + n)
+      }
+    }
+    if (!targets.size) {
+      unchanged()
+      return () => {}
+    }
+    // publish checks the complete snapshot after reading the plan and before
+    // its first write, then compares each file again as it is installed.
+    const rollback = publish(r.root, candidate, [...targets.keys()], unchanged)
+    try {
+      for (const [n, value] of accepted)
+        if (digest(r.root, n) !== value) throw Error('写回后内容不一致 ' + n)
+    } catch (e) {
+      rollback()
+      throw e
+    }
+    return rollback
+  }
+  return {
+    prepareReview,
+    assemble,
+    publicationDigest,
+    publicationScope,
+    apply,
+    clear,
+    root(name: string) {
+      if (name === 'verifier' && !candidate) throw Error('缺少待验收版本')
+      return name === 'verifier' ? candidate : (locations.get(name) ?? r.root)
+    },
+  }
+}
+
+// Retrying a failed isolated build must inspect the actual merged files, not
+// the original checkout which never received those changes.
+export function retained(r: Repo, previous: string, expectedTurn?: number) {
+  const state = file(r.state, 'swarm/' + previous)
+  const meta = file(state, 'candidate.json')
+  if (!fs.existsSync(meta) || !fs.existsSync(file(state, 'private'))) return
+  const { batch, turn, head, submitted, tree, assembling } = JSON.parse(fs.readFileSync(meta, 'utf8'))
+  if (assembling) return
+  if (!Number.isSafeInteger(turn) || turn < 1) throw Error('候选版本编号无效')
+  if ((batch !== undefined && batch !== previous) || (expectedTurn !== undefined && expectedTurn !== turn))
+    throw Error('保留的候选版本与原验收轮次不符')
+  const root = file(state, 'private/candidate-' + turn)
+  if (!fs.existsSync(root)) return
+  if ((tree !== undefined && tree !== treeId(root)) ||
+      git(root, 'rev-parse', 'HEAD') !== head || snapshot({ ...r, root }) !== submitted)
+    throw Error('保留的验收版本已变化')
+  return root
+}
+
+// The daemon persists Active before the adapter even starts assembly. A
+// failed second merge therefore cannot fall back to a self-consistent C1.
+export function reviewTurn(source: Entry[]) {
+  if (source.at(-1)?.type !== 'failed') return
+  const early = source.some(e => e.type === 'work' && e.name === 'verifier' &&
+    e.kind === 'review' && e.detail === '并行准备验收')
+  if (!early && !source.some(e => e.type === 'receipt')) return
+  const count = source.filter(e => e.type === 'active' && e.name === 'verifier').length
+  if (early && !count) throw Error('缺少原始候选验收轮次')
+  return count || undefined
+}
+
+export function recoverRoot(r: Repo, previous: string, turn?: number) {
+  if (turn === undefined) return
+  const root = retained(r, previous, turn)
+  if (!root) throw Error('缺少原始合并候选，不能在原工作区重验')
+  return root
+}

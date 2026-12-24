@@ -1,0 +1,447 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import { z } from 'zod'
+import { generatedGuide } from './managed-instructions.js'
+import { file, save } from './workspace.js'
+import { intents } from './swarm-mail.js'
+import { sandboxRun } from './swarm-sandbox.js'
+import { caseBuilder } from './swarm-case-builder.js'
+import { sourcePath, sourceView, safeMessage, type Work } from './swarm-work.js'
+import type { Capability } from './swarm-exchange.js'
+
+type Grants = {
+  root: string
+  files: readonly string[]
+  owns?: readonly string[]
+  work: (row: Work) => void
+  mailbox?: string
+  candidate?: string
+  early?: boolean
+  assert?: boolean
+  privateDir: string
+  checkRead?: () => void
+  received?: (names: readonly string[]) => void
+  inspect?: (index: number) => string
+  prepareCases?: boolean
+  deriveCases?: boolean
+  modules?: string[]
+  tested?: (rows:[string,string][],ok:boolean,examples:boolean) => void
+  overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
+  examples?: (root:string, signal:AbortSignal) => Promise<{passed:boolean}>
+  draft?: {
+    run: (signal: AbortSignal) => Promise<unknown>
+    invalidate: () => void
+    busy?: () => boolean
+    wait?: () => Promise<unknown> | undefined
+  }
+  language: 'node' | 'python'
+}
+const string = z.string()
+const names = z.array(string.max(33))
+function capability<T extends z.ZodObject>(
+  name: string,
+  description: string,
+  schema: T,
+  run: (input: z.infer<T>, signal: AbortSignal) => Promise<string>,
+): Capability {
+  const inputSchema = z.toJSONSchema(schema, { target: 'draft-7' })
+  delete inputSchema.$schema
+  return {
+    name,
+    description,
+    inputSchema,
+    async invoke(args, signal) {
+      signal.throwIfAborted()
+      const parsed = schema.safeParse(args)
+      if (!parsed.success || !isDeepStrictEqual(args, parsed.data)) throw Error('工具参数不符合本轮约束 ' + name)
+      return run(parsed.data, signal)
+    },
+  }
+}
+async function channel(url: string, name: string, args: unknown, signal: AbortSignal) {
+  if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/(?:candidate\/)?[a-f0-9-]{36}$/.test(url)) throw Error('本轮通道无效')
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    signal,
+    redirect: 'error',
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  })
+  if (!response.ok) throw Error('本轮受限通道已关闭')
+  const { result } = (await response.json()) as {
+    result?: { content?: { text: string; type: string }[]; isError?: boolean }
+  }
+  const rows = result?.content
+  if (!rows?.length || rows.some((row) => row.type !== 'text' || typeof row.text !== 'string'))
+    throw Error('受限通道缺少回执')
+  if (result?.isError) throw Error('本轮受限通道拒绝操作 ' + name)
+  return rows.map((row) => row.text).join('\n')
+}
+
+// Isolated threads cannot load repository instructions on their own. Permit
+// only the stock root guide. Custom/nested instructions need the regular CLI.
+export function checkToolScope(root: string, files: readonly string[]) {
+  const dirs = new Set(['.'])
+  if (!files.length) throw Error('受限工具需要明确的源码清单')
+  for (const name of files) {
+    if (!sourcePath(name)) throw Error('受限工具需要明确的源码文件')
+    for (let dir = path.posix.dirname(name); dir !== '.'; dir = path.posix.dirname(dir)) dirs.add(dir)
+  }
+  for (const dir of dirs)
+    for (const name of ['AGENTS.md', 'AGENTS.override.md', '.codex']) {
+      const target = file(root, path.posix.join(dir, name))
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false })
+      if (!stat) continue
+      if (
+        dir === '.' &&
+        name === 'AGENTS.md' &&
+        stat.isFile() &&
+        stat.nlink === 1 &&
+        stat.size < 16384 &&
+        fs.readFileSync(target, 'utf8').replaceAll('\r\n', '\n') === generatedGuide
+      )
+        continue
+      throw Error('存在自定义项目指引或配置，请使用标准执行通道')
+    }
+}
+
+// A path manifest proves write scope, not source delivery. A large candidate
+// can exceed the bounded inline packet. In that case require every changed
+// source via a post-merge read. Invocation, completion and unchanged read-only
+// snapshot are still checked by the transport and the caller before approval.
+export function reviewInventory() {
+  const missing = new Set<string>()
+  let bound = false
+  return {
+    bind(names: readonly string[], inline?: string) {
+      if (bound) throw Error('本次验收已绑定候选')
+      bound = true
+      const attached = new Set<string>()
+      if (inline) {
+        const {changed} = JSON.parse(inline)
+        for (const row of changed)
+          if (Array.isArray(row) && row.length === 3 && row.every(x => typeof x === 'string'))
+            attached.add(row[0])
+      }
+      for (const name of names) if (!attached.has(name)) missing.add(name)
+      return [...missing]
+    },
+    receive(names: readonly string[]) {
+      if (!bound) throw Error('尚未取得合并清单')
+      for (const name of names) missing.delete(name)
+    },
+    verify() {
+      if (!bound || missing.size) throw Error('缺少合并后实际变更文件的完整读取凭据')
+    },
+  }
+}
+
+export function capabilities(g: Grants) {
+  const { root, work } = g
+  const tools: Capability[] = []
+  if (g.mailbox) {
+    tools.push(
+      capability(
+        'swarm_post',
+        'Send a message to team members. Use an empty list for progress, all to broadcast.',
+        z.strictObject({
+          to: names.max(6),
+          message: string.min(1).max(4000),
+          intent: z.enum(intents).optional(),
+          replyTo: z.number().int().positive().nullable().optional(),
+        }),
+        (args, signal) => channel(g.mailbox!, 'swarm_post', args, signal),
+      ),
+    )
+    tools.push(
+      capability(
+        'swarm_read',
+        'Read new messages. full for the entire board. Wait once for specific peers (2.8s) or user (30s).',
+        z.strictObject({
+          full: z.boolean().optional(),
+          waitForUser: z.boolean().optional(),
+          waitForPeers: names.min(1).max(5).optional(),
+        }),
+        (args, signal) => channel(g.mailbox!, 'swarm_read', args, signal),
+      ),
+    )
+  }
+  const spec = z.strictObject({
+    module: g.modules ? z.enum(g.modules) : string,
+    member: g.language === 'python' ? string : string.optional(),
+    args: z.array(z.unknown()),
+    expect: z.record(string, z.unknown()),
+    keys: z.array(string).optional(),
+    pure: z.boolean().optional(),
+    ...(g.language === 'python' ? { raises: z.boolean().optional() } : {}),
+  })
+  // Never run an early plan on the candidate, share it with the developer, or accept it as
+  // evidence. The verifier receives the full merge before a separate assertion
+  // call can consume this private, ordered batch. Do not silently drop cases.
+  const batch = z.array(spec).min(1).max(16)
+  let pendingBatch: string | undefined
+  if (g.deriveCases && (!g.prepareCases || g.owns?.length || g.mailbox))
+    throw Error('仅预备独立验收可计算用例')
+  if (g.prepareCases) {
+    if (!g.assert || !g.candidate || !g.early || !g.checkRead) throw Error('缺少预备验收通道')
+    if (g.deriveCases) {
+      const builder = caseBuilder(g.privateDir,g.language,value=>{
+        const parsed=batch.safeParse(value)
+        if(!parsed.success || !isDeepStrictEqual(parsed.data,value) ||
+            parsed.data.some(row=>!Object.keys(row.expect).length)) return
+        return JSON.stringify(parsed.data)
+      })
+      tools.push(capability('derive_cases',
+        'Before receiving the merge, define cases as an array in an empty offline '+
+          (g.language==='python'?'Python 3':'Node ESM')+
+          ' sandbox. Calculate expectations independently using code. No output, files or project imports. Success freezes this batch. No tests run here.',
+        z.strictObject({program:string.min(1).max(32768)}),async ({program},signal)=>{
+          const result=await builder.derive(program,signal)
+          const status=JSON.parse(result)
+          if (status.ready) work({kind:'run',detail:'已冻结独立反例 · '+status.count+' 例'})
+          return result
+        }))
+      tools.push(capability('swarm_candidate',
+        'After derive_cases returns ready:true, wait for the complete candidate. After review, run the frozen batch with swarm_assert({}).',
+        z.strictObject({}),(_,signal)=>{
+          if (pendingBatch !== undefined) throw Error('不可重复领取候选')
+          pendingBatch=builder.sealed()
+          return channel(g.candidate!, 'swarm_candidate', {}, signal)
+        }))
+    } else tools.push(capability('swarm_candidate',
+      'Submit independent cases before seeing the merge. Wait for the full candidate. After review call swarm_assert with empty arguments to execute this batch.',
+      z.strictObject({ cases:batch }), ({cases},signal) => {
+        const json = JSON.stringify(cases)
+        if (pendingBatch !== undefined || Buffer.byteLength(json) > 32768)
+          throw Error('重复或过大的预备样本')
+        pendingBatch = json
+        return channel(g.candidate!, 'swarm_candidate', {}, signal)
+      }))
+  } else if (g.early && g.candidate)
+    tools.push(
+      capability(
+        'swarm_candidate',
+        'Wait for the verified merge, latest messages and L1 results.',
+        z.strictObject({}),
+        (args, signal) => channel(g.candidate!, 'swarm_candidate', args, signal),
+      ),
+    )
+  if (g.assert && g.candidate) {
+    let sequence = Promise.resolve()
+    tools.push(
+      capability(
+        'swarm_assert',
+        g.prepareCases
+          ? 'First call with {} to run your pending batch on the received candidate. Only then supply cases to run additional batches.'
+          : 'Test an ordered batch of new independent cases against the merged modules, in a read-only offline sandbox.',
+        z.strictObject({ cases: g.prepareCases ? batch.optional() : batch }),
+        ({ cases }, signal) => {
+          // A turn may request multiple batches concurrently. Admit none before
+          // receipt, then preserve their order on the one-at-a-time probe.
+          g.checkRead?.()
+          const json = cases ? JSON.stringify(cases) : pendingBatch
+          if (!json || (pendingBatch && cases) || (g.prepareCases && pendingBatch === undefined))
+            throw Error('首次实测须执行原预备批次，后续调用须补充新样本')
+          if (pendingBatch) pendingBatch = ''
+          const result = sequence.then(() => channel(g.candidate!, 'swarm_assert', {json}, signal))
+          sequence = result.then(
+            () => {},
+            () => {},
+          )
+          return result
+        },
+      ),
+    )
+  }
+  if (g.inspect) {
+    if (!g.prepareCases || !g.early || !g.assert || g.owns?.length || !g.checkRead)
+      throw Error('仅预备验收者可核对本轮私有样本')
+    tools.push(capability('inspect_case',
+      'Inspect original positional args and matched fields of a successful swarm_assert case by its one-based index. This does not run a test or count as evidence.',
+      z.strictObject({index:z.number().int().min(1).max(256)}),
+      async ({index}) => {
+        g.checkRead!()
+        return g.inspect!(index)
+      }))
+  }
+  const selected = new Set(g.files),
+    granted = new Set(g.owns ?? [])
+  if ([...granted].some((n) => !selected.has(n)) || selected.size > 12 || !selected.size)
+    throw Error('缺少可复核的已授权源码视图')
+  if ((g.overlay || g.examples) && (!granted.size || g.assert || g.early))
+    throw Error('仅开发者可使用上游快照或公开接口自测')
+  const retrieve = (names: string[]) => {
+    g.checkRead?.()
+    if (!names.length || names.some((n) => !selected.has(n))) throw Error('仅可读取授权源码')
+    const result = sourceView(root, names, 256 * 1024)
+    if (!result) throw Error('本轮源码已变化、过大或不宜附挂')
+    return JSON.parse(result) as [string, string][]
+  }
+  tools.push(
+    capability(
+      'read_source',
+      'Read selected sources. Empty files lists available paths.' +
+        (g.overlay ? ' Includes committed peer snapshots. Empty list also shows current mounts.' : ''),
+      z.strictObject({ files: z.array(string).max(12) }),
+      async ({ files }) => {
+        g.checkRead?.()
+        work({ kind: 'read', detail: '查阅已选源码' })
+        if (!files.length) {
+          if (!g.overlay) return JSON.stringify([...selected])
+          const {mounts} = g.overlay([...selected].map(n => [n,'']))
+          return JSON.stringify({files:[...selected],mounts})
+        }
+        const current = retrieve(files)
+        const payload = JSON.stringify(g.overlay?.(current).rows ?? current)
+        g.received?.(files)
+        return payload
+      },
+    ),
+  )
+  if (!granted.size) return tools
+  const initial = new Map(retrieve([...granted]))
+  let testing = false
+  const change = z.strictObject({ file: string, before: string.optional(), text: string.max(96000) })
+  tools.push(
+    capability(
+      'edit_source',
+      'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.',
+      z.strictObject({ edits: z.array(change).min(1).max(12) }),
+      async ({ edits }, signal) => {
+        if (testing || g.draft?.busy?.()) throw Error('自测进行中，不能改动源码')
+        const names = edits.map((e) => e.file)
+        if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
+          throw Error('越界或重复修改')
+        const pending = []
+        for (const { file: name, before, text } of edits) {
+          const current = retrieve([name])[0][1]
+          if (current !== initial.get(name)) throw Error('写前源码被并发修改')
+          if (
+            before !== undefined &&
+            (!before || !current.includes(before) || current.indexOf(before) !== current.lastIndexOf(before))
+          )
+            return JSON.stringify({ applied: false, reason: 'before 必须唯一匹配', file: name })
+          const body = before === undefined ? text : current.replace(before, () => text)
+          if (
+            !body.trim() ||
+            /[\0\u001b\ufffd\p{Cs}]/u.test(body) ||
+            !sourceView(root, [name], 256 * 1024, new Map([[name, body]])) ||
+            Buffer.byteLength(body) > 96000 ||
+            safeMessage(body) !== body.replaceAll('\r\n', '\n')
+          )
+            throw Error('源码内容不适合受限写入')
+          pending.push({ name, body })
+        }
+        for (const { name, body } of pending) {
+          const target = file(root, name)
+          const st = fs.lstatSync(target)
+          if (!st.isFile() || st.nlink !== 1 || retrieve([name])[0][1] !== initial.get(name))
+            throw Error('写前源码已变化')
+          save(target, body, st.mode & 0o777)
+          initial.set(name, body)
+          work({ kind: 'write', detail: '已更新负责文件', file: name })
+        }
+        if (!g.draft) return JSON.stringify({ applied: true, files: names })
+        testing = true
+        try {
+          const publicTests = await g.draft.run(signal)
+          return JSON.stringify({applied:true, files:names, publicTests})
+        } finally { testing = false }
+      },
+    ),
+  )
+  // Never execute submitted text on the host, or expose .git, private
+  // orchestration files or ignored content through a developer test.
+  const python = g.language === 'python'
+  const source = string.min(1).max(32768)
+  let lastScript: string | undefined
+  tools.push(
+    capability(
+      'run_selftest',
+      (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
+        ' script on the selected source snapshot only. Offline, read-only, no installed packages, use relative paths under the current directory. This does not replace independent checks.' +
+        ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.' +
+        (g.examples ? ' Pass {} to run typed examples for your assigned modules.' : '') +
+        (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),
+      z.strictObject({ script: source.optional(), reuse: z.boolean().optional(),
+        before: source.optional(), after: string.max(32768).optional() }),
+      async ({ script, reuse, before, after }, signal) => {
+        if (testing) throw Error('同一作者不能并发执行两个自测')
+        if (reuse) {
+          if (!lastScript || script !== undefined || (before === undefined) !== (after === undefined))
+            throw Error('须先执行自测，再原样复跑或指定一组替换')
+          script = lastScript
+          if (before !== undefined) {
+            const at = script.indexOf(before)
+            if (at < 0 || at !== script.lastIndexOf(before))
+              return JSON.stringify({executed:false,reason:'自测 before 必须唯一匹配'})
+            script = source.parse(script.replace(before,() => after!))
+          }
+        } else if (before !== undefined || after !== undefined) throw Error('仅复跑时允许局部更正')
+        if (script === undefined && !g.examples) {
+          const pending = g.draft?.wait?.()
+          if (!pending) throw Error('还没有需要等待的写后检查')
+          return JSON.stringify({ publicTests:await pending })
+        }
+        const current = retrieve([...selected])
+        const {rows,mounts} = g.overlay?.(current) ?? {rows:current,mounts:undefined}
+        const snapshot = fs.mkdtempSync(path.join(g.privateDir, 'unit-'))
+        testing = true
+        try {
+          for (const [name, body] of rows) save(file(snapshot, name), body)
+          if (mounts?.length) work({ kind:'read', detail:'自测只读挂载已完成上游 · ' + mounts.length + ' 位' })
+          if (script === undefined) {
+            work({kind:'test',detail:'作者自测 · 公开接口'})
+            const examples = await g.examples!(snapshot,signal)
+            g.tested?.(rows,examples.passed,true)
+            if (!examples.passed) g.draft?.invalidate()
+            work({kind:examples.passed?'result':'error', detail:'公开接口 · ' + (examples.passed?'通过':'未通过')})
+            return JSON.stringify({examples,mounts,publicTests:await g.draft?.wait?.()})
+          }
+          work({ kind: 'test', detail: '作者自测 · 只读无网沙箱' })
+          const command = python
+            ? ['python3', '-B', '-S', '-']
+            : ['node', '--permission', '--allow-fs-read=/work', '--no-warnings', '--input-type=module', '-']
+          // Always re-establish current evidence after a failed supplemental
+          // check. The two independent sandboxes see the same frozen files.
+          const [scriptRun,contractRun]=await Promise.allSettled([
+            sandboxRun(snapshot, command, 30000, signal, script, 4096),
+            g.examples?.(snapshot,signal),
+          ])
+          if (scriptRun.status==='rejected') throw scriptRun.reason
+          if (contractRun.status==='rejected') throw contractRun.reason
+          signal.throwIfAborted()
+          const result=scriptRun.value, examples=contractRun.value
+          const ok=result.code===0 && (!g.examples || examples?.passed===true)
+          lastScript = script
+          g.tested?.(rows,ok,!!examples)
+          if (!ok) g.draft?.invalidate()
+          if (examples) work({kind:examples.passed?'result':'error',detail:'公开接口复核 · '+(examples.passed?'通过':'未通过')})
+          work({
+            kind: result.code ? 'error' : 'result',
+            detail: '作者自测 · 退出码 ' + result.code + ' · ' + result.ms + ' ms',
+          })
+          return JSON.stringify({
+            code: result.code, examples,
+            stdout: safeMessage(result.stdout),
+            stderr: safeMessage(result.stderr),
+            trimmed: result.trimmed,
+            ...(result.code ? {rerun:'reuse:true'} : {}),
+            mounts,
+            publicTests: await g.draft?.wait?.(),
+          })
+        } catch (err) {
+          g.tested?.([],false,false)
+          g.draft?.invalidate()
+          throw err
+        } finally {
+          testing = false
+          if (path.dirname(snapshot) === g.privateDir && fs.realpathSync.native(snapshot) === snapshot)
+            fs.rmSync(snapshot, { recursive: true, force: true })
+        }
+      },
+    ),
+  )
+  return tools
+}
