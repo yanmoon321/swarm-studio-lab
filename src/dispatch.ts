@@ -14,7 +14,8 @@ import { config } from './config.js'
 import { rolePolicy } from './roles.js'
 import { type Config } from './schema.js'
 import { slots, canReview, verifyReferences, assertCurrent } from './admission.js'
-import { command, policyDigest } from './invocation.js'
+import { command, policyDigest, workerPrompt } from './invocation.js'
+import { acpCommand } from './models.js'
 import { foreground } from './execution.js'
 import { inspectJob } from './monitor.js'
 
@@ -29,6 +30,7 @@ export function planJob(
   previous?: Job,
   allocation?: Job['allocation'],
   batchBaseline?: (task: string, source: string) => string,
+  hostTools = false,
 ): Plan {
   const args = [...invocation]
   let parent: Job | undefined
@@ -129,7 +131,13 @@ export function planJob(
   // A preview may run without a local built-in binary. Static policy is identical.
   if (!dry) {
     job.policyDigest = policyDigest(c, job)
-    command(r, c, job, '<report>')
+    if (hostTools && job.provider !== 'codex') {
+      // Hosted agents set these options via session/set_config_option.
+      // Never require (or synthesize) a text-CLI argument for this path.
+      if (!job.model || !job.effort || !acpCommand(r.state,job.provider)?.length)
+        throw Error('受限执行缺少 ACP、模型或推理档位')
+      workerPrompt(r,c,job)
+    } else command(r, c, job, '<report>')
   }
   return { tree: r, settings: c, job, previous }
 }

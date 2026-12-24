@@ -8,7 +8,7 @@ import { intents } from './swarm-mail.js'
 import { sandboxRun } from './swarm-sandbox.js'
 import { caseBuilder } from './swarm-case-builder.js'
 import { sourcePath, sourceView, safeMessage, type Work } from './swarm-work.js'
-import type { Capability } from './swarm-isolated.js'
+import type { Capability } from './swarm-exchange.js'
 
 type Grants = {
   root: string

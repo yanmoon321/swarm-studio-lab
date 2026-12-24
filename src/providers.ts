@@ -13,6 +13,7 @@ const adapterSchema = z.looseObject({
   modelArgs: argv.optional(),
   effortArgs: argv.optional(),
   acpArgs: argv.optional(),
+  swarmAcpFor: z.string().optional(),
 })
 export type Adapter = z.infer<typeof adapterSchema>
 type Cli = {
@@ -139,6 +140,8 @@ export function validateAdapter(value: unknown): Adapter {
   )
     throw Error('自定义执行平台需要绝对路径和字符串参数数组')
   const v = result.data
+  if (v.swarmAcpFor !== undefined && (!v.acpArgs || builtin(v.swarmAcpFor)?.prompt === undefined))
+    throw Error('swarmAcpFor 需要 acpArgs 和已知的命令行参数平台')
   if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(v.executable)) {
     const resolved = shim(v.executable)
     if (!resolved) throw Error('请用实际可执行文件和参数注册本机程序')

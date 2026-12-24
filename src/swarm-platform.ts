@@ -42,8 +42,9 @@ export function agyDenials() {
 // planning, even when no developer is using the same provider.
 export function reviewCapacity(
   route: Route, initial: number, workers: ReadonlyMap<string, number>, capacity: (provider: string) => number,
+  controlled = false,
 ) {
-  if (route.provider !== 'codex' || initial < 2) return false
+  if ((!controlled && route.provider !== 'codex') || initial < 2) return false
   try { return (workers.get(route.provider) ?? capacity(route.provider)) === initial }
   catch { return false } // ordinary serial review remains mandatory
 }
@@ -192,13 +193,14 @@ export function routing(r: Repo, c: Config | undefined, writing: boolean, opts: 
 
 // Text adapters write their final answer to stdout. Accept a single JSON
 // document, optionally fenced. Do not mine arbitrary logs for a success flag.
-export function decodeReply(stdout: string, name: string, provider: string) {
+export function decodeReply(stdout: string, name: string, provider: string, structured = false) {
   const raw = stripVTControlCharacters(stdout).trim()
   const fenced = raw.match(/^```(?:json)?\s*\n([\s\S]*?)\n\s*```$/i)
   try {
     const result = JSON.parse(fenced?.[1] ?? raw)
-    if (provider === 'agy' && result.status !== 'SUCCESS') throw Error()
-    const doc = provider === 'agy' ? result.structured_output : result
+    const envelope = !structured && provider === 'agy'
+    if (envelope && result.status !== 'SUCCESS') throw Error()
+    const doc = envelope ? result.structured_output : result
     if (name === 'coordinator') {
       if (!Array.isArray(doc.workers)) throw Error()
     } else if (

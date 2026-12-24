@@ -8,6 +8,11 @@ import type { Config } from './schema.js'
 
 type Writers = NonNullable<Config['roles'][string]['swarmWriters']>
 
+// Latency policy for independent work. This is the measured workload
+// region, not a claim of price parity for any particular line count.
+const parallelLines = 800
+const linesPerWriter = 200
+
 // Only the invoking host can provide the write boundary. A path appearing
 // in Markdown, the inventory, a model response or a post never expands it.
 export function teamPolicy(r: Repo, requested: string | undefined, configured: Writers | undefined,
@@ -30,7 +35,7 @@ export function teamPolicy(r: Repo, requested: string | undefined, configured: W
   if (fixed && scope.length && fixed > scope.length) throw Error('作者人数超过授权路径数')
   const prompt = [
     fixed ? '主会话指定恰好 ' + fixed + ' 名开发作者。严格遵守人数，每人至少一个不重叠的文件。' :
-      mode === 'auto' && !peers ? '主会话允许 1 至 6 名开发作者。先估计实现规模和耦合度。短任务或紧耦合任务集中给一人，约 600 行以上且职责独立时才并行。用户指定人数或协作要求优先。' : '',
+      mode === 'auto' && !peers ? '主会话允许 1 至 6 名开发作者。先估计实现规模和耦合度。短任务或紧耦合任务集中给一人，预计至少 ' + parallelLines + ' 行、最大模块不超过一半且能独立验证时，可为缩短交付时间并行安排最多四人。费用优先时集中给一人。用户指定人数或协作要求优先。' : '',
     peers && mode !== 'open' ? '任务含明确同伴协作要求，至少分给两人。' : '',
     scope.length ? '调用方已限定全部可写文件。逐一分配，不得增减。授权清单 ' + JSON.stringify(scope) : '',
   ].filter(Boolean).join('\n')
@@ -93,7 +98,7 @@ export function interfacePlan(scope:readonly string[], estimates:readonly Effort
   // dominant file. Reserve one slot for an overlapping independent reviewer.
   const slots = Math.min(4,scope.length,Math.max(1,capacity-1))
   const count = mode === 'auto'
-    ? total < 800 || sorted[0].lines*2>total ? 1 : Math.min(slots,Math.floor(total/200))
+    ? total < parallelLines || sorted[0].lines*2>total ? 1 : Math.min(slots,Math.floor(total/linesPerWriter))
     : mode
   if (!Number.isInteger(count) || count < 1 || count > scope.length) return
   const bins = Array.from({length:count},()=>({lines:0,files:[] as string[]}))

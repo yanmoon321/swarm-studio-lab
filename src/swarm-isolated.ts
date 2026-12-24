@@ -3,21 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { stopTree } from './runtime.js'
 
 type Dict = Record<string, unknown>
-export type Capability = {
-  name: string
-  description: string
-  inputSchema: object
-  invoke(args: unknown, signal: AbortSignal): Promise<string>
-}
-export type Resource = {
-  model: string
-  effort: string
-  prompt: string
-  schema: object
-  role: string
-  tools: Capability[]
-  observe(row: object): void
-}
+import type { Resource } from './swarm-exchange.js'
+export type { Resource, Capability } from './swarm-exchange.js'
 type Invocation = {
   name: string
   args: unknown

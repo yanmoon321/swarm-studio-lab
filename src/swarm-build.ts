@@ -57,6 +57,7 @@ export function development(
   flags: (name: string, index: number) => string[],
   generated = false,
   projection?: Parameters<typeof isolate>[4],
+  hostTools = false,
 ) {
   if (!c.roles.build || c.roles.build.readOnly) throw Error('项目没有可写的 build 角色')
   const planned = taskBaselines(r)
@@ -66,7 +67,7 @@ export function development(
     const task = arg.slice(at + 1)
     if (!generated && task.startsWith('swarm:')) throw Error('不能重用 Swarm 内部分工')
     if (!task.trim() || task.startsWith('-')) throw Error('需要有效的任务书')
-    const { job } = planJob(r, c, 'build', task, ['--wait', ...flags(name, i)], undefined, undefined, planned)
+    const { job } = planJob(r, c, 'build', task, ['--wait', ...flags(name, i)], undefined, undefined, planned,hostTools)
     return { name, job }
   })
   const scope = plans.flatMap((p) => p.job.owns ?? [])
@@ -113,7 +114,7 @@ export function development(
         throw Error('分工必须完整、互斥且不超出原任务书负责路径')
       const splitBase = taskBaselines(r)
       approved = team.map((w, i) => {
-        const { job } = planJob(r, c, 'build', plans[0].job.task, ['--wait', ...flags(w.name, i)], undefined, undefined, splitBase)
+        const { job } = planJob(r, c, 'build', plans[0].job.task, ['--wait', ...flags(w.name, i)], undefined, undefined, splitBase,hostTools)
         if (job.baseline !== plans[0].job.baseline || job.references !== plans[0].job.references)
           throw Error('拆分期间原始任务发生变化')
         const directories = publication.directories.filter(p => w.files!.includes(p))

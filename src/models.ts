@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { adapter, builtin, executable } from './providers.js'
+import { adapter, builtin, executable, registered, validName, validateAdapter } from './providers.js'
 import { stopTree } from './runtime.js'
 import type { Repo } from './workspace.js'
 
@@ -110,15 +110,58 @@ async function codex(cwd: string, cmd: Command) {
   })
 }
 
-async function acp(cwd: string, cmd: Command): Promise<Details> {
+// One ACP wire implementation for model discovery and execution. No client
+// file, terminal, MCP or permission capability is advertised in either use.
+type Connection = import('@agentclientprotocol/sdk').ClientContext
+type Notification = import('@agentclientprotocol/sdk').SessionNotification
+type Hello = import('@agentclientprotocol/sdk').InitializeResponse
+export async function withAcp<T>(io: Pick<Child,'stdin'|'stdout'>,
+  run:(ctx:Connection,init:Hello,methods:typeof import('@agentclientprotocol/sdk').methods)=>Promise<T>,
+  hooks?: {update:(n:Notification)=>void; denied:()=>void}) {
   const { client, methods, ndJsonStream, PROTOCOL_VERSION } = await import('@agentclientprotocol/sdk')
-  return probe(cwd, cmd, async ({ stdin, stdout }) => {
-    const stream = ndJsonStream(Writable.toWeb(stdin), Readable.toWeb(stdout) as ReadableStream<Uint8Array>)
-    return client({ name: 'agent-workflow' }).connectWith(stream, async (ctx) => {
-      const init = await ctx.request(methods.agent.initialize, {
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: {},
-      })
+  const stream = ndJsonStream(Writable.toWeb(io.stdin), Readable.toWeb(io.stdout) as ReadableStream<Uint8Array>)
+  const app = client({ name: 'agent-workflow' })
+    .onRequest(methods.client.session.requestPermission,() => {
+      hooks?.denied()
+      return {outcome:{outcome:'cancelled'}}
+    })
+    .onRequest('*',() => {
+      hooks?.denied()
+      throw Error('未授权的 ACP 客户端请求')
+    })
+    .onNotification(methods.client.session.update,({params})=>{ hooks?.update(params) })
+  return app.connectWith(stream,async ctx=>{
+    const init = await ctx.request(methods.agent.initialize,{
+      protocolVersion:PROTOCOL_VERSION,
+      clientCapabilities:{},
+    })
+    if (init.protocolVersion !== PROTOCOL_VERSION) throw Error('ACP 协议版本不兼容')
+    return run(ctx,init,methods)
+  })
+}
+
+// Only explicit, locally registered bridges can provide ACP for a text
+// adapter. They do not replace that CLI's normal launch or model discovery.
+export function acpCommand(state:string, provider:string, discovery?:string[]) {
+  const cli=builtin(provider)
+  if (!discovery && cli?.prompt !== undefined) {
+    const selected=Object.entries(registered(state)).filter(([,a])=>a?.swarmAcpFor===provider)
+    if (selected.length>1) throw Error('同一执行平台不能绑定多个 ACP 通道')
+    if (selected.length) {
+      const [name,spec]=selected[0]
+      if (!validName(name) || builtin(name) || name==='generic') throw Error('无效的本机 ACP 通道')
+      const local=validateAdapter(spec)
+      if (!local.acpArgs) throw Error('缺少 ACP 启动参数')
+      return [local.executable,...local.acpArgs]
+    }
+  }
+  if (cli) return cli.acpArgs && [...(discovery??executable(provider,state)),...cli.acpArgs]
+  const local=adapter(state,provider)
+  return local.acpArgs && [local.executable,...local.acpArgs]
+}
+
+async function acp(cwd: string, cmd: Command): Promise<Details> {
+  return probe(cwd,cmd,io=>withAcp(io,async (ctx,init,methods)=>{
       const session = await ctx.request(methods.agent.session.new, { cwd, mcpServers: [] })
       const result: Details = { source: 'ACP', models: [] }
       for (const field of session.configOptions ?? []) {
@@ -145,8 +188,7 @@ async function acp(cwd: string, cmd: Command): Promise<Details> {
       if (init.agentCapabilities?.sessionCapabilities?.close)
         await ctx.request(methods.agent.session.close, { sessionId: session.sessionId }).catch(() => {})
       return result
-    })
-  })
+  }))
 }
 
 function settings(file: string) {
@@ -221,11 +263,10 @@ async function query(r: Repo, provider: string): Promise<Details> {
     }
     return result
   }
-  const cli = builtin(provider)
-  const args = cli ? cli.acpArgs : adapter(r.state, provider).acpArgs
-  if (!args) return { source: 'executor', models: [] }
   // A custom adapter's acpArgs replace its dispatch arguments.
-  const result = await acp(r.root, [...(cli ? cmd : [cmd[0]]), ...args]).catch(() => undefined)
+  const bridge = acpCommand(r.state,provider,cmd)
+  if (!bridge) return { source: 'executor', models: [] }
+  const result = await acp(r.root,bridge).catch(() => undefined)
   if (provider === 'opencode' && !result?.models.length) {
     const list = await run('models').catch(() => '')
     if (list)
