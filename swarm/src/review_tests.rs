@@ -22,6 +22,16 @@ fn run_with_work_bytes(
     script: Vec<Value>,
     bytes: usize,
 ) -> (Result<()>, Vec<Value>) {
+    cohort(prepare, budget, script, bytes, false)
+}
+
+fn cohort(
+    prepare: bool,
+    budget: usize,
+    script: Vec<Value>,
+    bytes: usize,
+    solo: bool,
+) -> (Result<()>, Vec<Value>) {
     let dir = JournalDir(std::env::temp_dir().join(Uuid::new_v4().to_string()));
     fs::create_dir(&dir.0).unwrap();
     let store = Store::open(&dir.0).unwrap();
@@ -34,12 +44,16 @@ fn run_with_work_bytes(
     let id = Uuid::new_v4().to_string();
     let (tx, input) = std::sync::mpsc::channel();
     let route = json!({"provider":"local","limit":3});
-    let plan = json!({
+    let mut plan = json!({
         "workers":[{"name":"a","task":"first","files":["a"]},
                    {"name":"b","task":"second","files":["b"]}],
         "constraints":["check both"]
     });
     let mut allocation = json!({"routes":{"a":route,"b":route},"receipts":[]});
+    if solo {
+        plan["workers"] = json!([{"name":"a","task":"both","files":["a","b"]}]);
+        allocation["routes"] = json!({"a":route});
+    }
     if prepare {
         allocation["prepareReview"] = json!(true);
     }
@@ -138,6 +152,43 @@ fn journal(frames: &[Value]) -> Vec<Entry> {
         .filter_map(|f| f.get("row"))
         .map(|r| serde_json::from_value(r.clone()).unwrap())
         .collect()
+}
+
+#[test]
+fn one_writer_can_pause_add_a_reader_and_resume_during_prepared_review() {
+    let (result, frames) = cohort(
+        true,
+        5,
+        vec![
+            json!({"action":Action::Pause, "target":"a"}),
+            json!({"action":Action::Add, "target":"reader"}),
+            done(3),
+            json!({"action":Action::Send, "target":"a"}),
+            done(1),
+            json!({"action":Action::Resume, "target":"a"}),
+            done(4),
+            received(2),
+            done(2),
+            json!({"sealed":true, "status":"done"}),
+        ],
+        0,
+        true,
+    );
+    result.unwrap();
+    let calls: Vec<_> = frames.iter().filter(|f| f["type"] == "call").collect();
+    let names: Vec<_> = calls.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["coordinator", "a", "verifier", "reader", "a"]);
+    assert_eq!(calls[2]["earlyReview"], true);
+    assert_eq!(calls[3]["extra"], true);
+    assert!(calls[3]["prompt"].as_str().unwrap().contains("禁止修改"));
+    let ready = frames
+        .iter()
+        .position(|f| f["type"] == "reviewReady")
+        .unwrap();
+    assert!(frames[..ready]
+        .iter()
+        .any(|f| f["row"]["name"] == "reader" && f["row"]["type"] == "idle"));
+    assert_eq!(frames.last().unwrap()["row"]["turns"], 5);
 }
 
 #[test]

@@ -356,7 +356,7 @@ impl Swarm {
         self.recent.retain(|(sender, _), _| sender != name);
         self.calls.push(Some(name.into()));
         let rule = match name {
-            "coordinator" if self.develop => "你是主会话委派的只读协调者。自己查看项目、现有修改和约束，根据共同目标制定可落地的开发计划。不得让用户提供任务书或分工。把独立交付物分给 2 到 6 名开发成员并行实现，高耦合且不可拆时可只派一人。每人 name 用简短小写英文标识，task 写清实现、与谁协商接口、自测和可观察的验收标准。files 只列此人要改或创建的具体文件，使用项目相对路径和正斜线，不能填目录、通配符或重复分配共享文件，不得扩大用户授权或修改工作流配置。每位开发者在独立工作区运行，看不到同伴未交付的改动。开发者只做本模块自测，禁止向开发者派发跨模块集成测试。不要亲自写代码。",
+            "coordinator" if self.develop => "你是主会话委派的只读协调者。自己查看项目、现有修改和约束，根据共同目标制定可落地的开发计划。不得让用户提供任务书或分工。如主会话指定作者人数或路由策略，按其分工。否则把独立交付物分给 2 到 6 名开发成员并行实现，高耦合且不可拆时可只派一人。每人 name 用简短小写英文标识，task 写清实现、与谁协商接口、自测和可观察的验收标准。files 只列此人要改或创建的具体文件，使用项目相对路径和正斜线，不能填目录、通配符或重复分配共享文件，不得扩大用户授权或修改工作流配置。每位开发者在独立工作区运行，看不到同伴未交付的改动。开发者只做本模块自测，禁止向开发者派发跨模块集成测试。不要亲自写代码。",
             "coordinator" if self.planning_writes => "按任务书把开发拆给 2 到 6 名可并行工作的实现者。每个成员 name 为简短小写英文标识，task 说明实现目标、依赖和完成标准，files 是分给他的负责路径数组。必须逐字分配全部授权路径，每条恰好出现一次，禁止新增、拆分路径或交叉负责。请阅读任务书，只做分工。",
             "coordinator" => "将目标拆成 2 至 4 个互补的只读调查任务。返回 workers 数组，每项 name 为简短小写英文标识，task 为具体职责和完成标准。不要亲自解题。",
             "verifier" if self.recovery.as_ref().is_some_and(|r|r.mode==Action::Retry) => "本次只重试验收，to 必须为空。核对实际文件与上次未通过的项目，执行必要的只读检查，给出命令及结果。任何缺陷、未完成或证据不足均报告 blocked=true。",
@@ -785,7 +785,7 @@ impl Swarm {
             )?;
         }
         let mut prepare =
-            automatic && self.board_cursor && allocation.prepare_review && self.writers.len() >= 2;
+            automatic && self.board_cursor && allocation.prepare_review && !self.writers.is_empty();
         loop {
             self.advance(&mut team)?;
             if prepare {

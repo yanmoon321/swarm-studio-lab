@@ -98,9 +98,10 @@ function mappedView(cwd: string, document: string, hints: string, merged: boolea
     }
   }
   if (!tracked.has(document.toLowerCase()) || !names.length) return
+  const paths = new Set(hints.match(/[\p{L}\p{N}_./-]+\.[A-Za-z0-9]+/gu)?.map(p => p.replace(/^\.\//,'')))
   const mentioned = names.filter(n => {
     const base = path.posix.basename(n)
-    return hints.includes(n) || (counts.get(base) === 1 && hints.includes(base))
+    return paths.has(n) || (counts.get(base) === 1 && paths.has(base))
   })
   const status = git(cwd,'status','--porcelain=v1','-z','--untracked-files=all').split('\0').filter(Boolean)
   const limit = merged ? 24576 : 8192

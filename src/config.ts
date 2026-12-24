@@ -77,6 +77,7 @@ export function validateConfig(root: string, c: Config) {
   checkEffective(c)
   for (const name of Object.keys(c.providers)) if (!validName(name)) throw Error('无效平台 ' + name)
   for (const [name, role] of Object.entries(c.roles)) {
+    if (role.swarmWriters !== undefined && name !== 'build') throw Error('swarmWriters 仅用于 build 角色')
     if (!role.swarmPlatforms) continue
     if (!['build', 'research'].includes(name)) throw Error('swarmPlatforms 仅用于 build 和 research 工作成员')
     for (const id of role.swarmPlatforms)

@@ -5,6 +5,7 @@ import { prepareChecks } from './swarm-checks.js'
 import { sandboxChecks, sandboxPolicy, sandboxProfile } from './swarm-sandbox.js'
 import { jsModule, nativeProbe } from './swarm-native-probe.js'
 import { nodeDependencies } from './swarm-deps.js'
+import { directPlan, teamPolicy } from './swarm-team.js'
 import { candidateGate, serialGate } from './swarm-gate.js'
 import { replayCases } from './swarm-replay.js'
 import { cooperation } from './swarm-cooperation.js'
@@ -43,10 +44,11 @@ const object = (properties: Record<string, unknown>) => ({
   additionalProperties: false,
 })
 const plan = object({ workers: { type: 'array', items: object({ name: string, task: string }) } })
-const partitionSchema = (linked: boolean) => object({
+const partitionSchema = (linked: boolean, fixed?: number) => object({
   constraints: { type: 'array', items: string },
   workers: {
     type: 'array',
+    ...(fixed ? {minItems:fixed,maxItems:fixed} : {}),
     items: object({ name: string, task: string, files: { type: 'array', items: string },
       ...(linked ? { acceptanceIds: { type: 'array', items: string } } : {}) }),
   },
@@ -150,7 +152,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--context-file 需求.md] [--reuse-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -176,6 +178,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       'interface-delta': { type: 'boolean' },
       prefetch: { type: 'boolean' },
       'repo-map': { type: 'boolean' },
+      writers: { type: 'string' },
+      scope: { type: 'string', multiple: true },
       metrics: { type: 'boolean' },
       comet: { type: 'string' },
       replan: { type: 'boolean' },
@@ -220,6 +224,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const settings = hasConfig(r.root) ? config(r) : undefined
   if (delegate && !settings) throw Error('自动委派需要已接入的项目')
   const writing = !!(v.write || v.build)
+  const ordinary = delegate && v.write && !linked && !recovery
+  if ((v.writers !== undefined || v.scope) && !ordinary) throw Error('--writers 和 --scope 仅用于普通 delegate --write')
   const sandboxed = !!v['sandbox-checks']
   if (sandboxed && !writing && !recovery) throw Error('--sandbox-checks 只适用于独立开发副本')
   if (v.probe !== undefined && v.probe !== 'node') throw Error('--probe 需要 node')
@@ -290,7 +296,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const source = writing ? cooperationSource(r.root, goal) : ''
   const requirements = context && source !== context.source ? source + '\n' + context.source : source
   let coop = cooperation(goal, rules, requirements)
-  const partition = partitionSchema(linked)
+  // A collaboration request can veto the shortcut, never enable it.
+  const peers = !!coop.instruction || /多人|多名|(?:并行|分工|协作|多位|多[个名])(?:开发|实现|编写|完成)|[二两三四五六2-6]\s*(?:位|个|名)?(?:作者|开发|成员|代理)|\b(?:teamwork|collaborat\w*|in parallel|(?:two|three|four|five|six|[2-6])\s+(?:authors|developers|agents|workers))\b/i.test(goal + '\n' + requirements)
+  const team = teamPolicy(r,v.writers,ordinary ? settings?.roles.build.swarmWriters : undefined,v.scope,peers)
+  const partition = partitionSchema(linked,team.fixed)
   if (repair) save(path.join(dir, 'probe-scope.json'), JSON.stringify(commonJS))
   const planning = v.write || builds?.split ? partition : plan
   save(path.join(dir, 'plan.json'), JSON.stringify(planning))
@@ -444,6 +453,20 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (coordinator && context) work({ kind: 'read', detail: context.marker(id) })
     if (coordinator && sandboxed) work({kind:'read',detail:sandboxPolicy})
     if (coordinator && profile) work({kind:'read',detail:profile})
+    if (coordinator && ordinary && team.direct && mapped && opening && v.probe && !proofLog.nodeScript &&
+        proofLog.required.length && !v.platform?.some(p => p.includes('=')) &&
+        !rows.some(e => e.type === 'control') && !requirements.includes(exactIntegerTag)) {
+      const snapshot = planView(root,opening.name,goal + '\n' + opening.source)
+      const prepared = snapshot && directPlan(team.scope,opening.source,snapshot.view)
+      if (snapshot && prepared) {
+        team.check(prepared.workers)
+        opening.check()
+        planFiles = snapshot
+        work({kind:'read',detail:'已按授权范围直派 · 1 名作者 · 规划模型调用 0'})
+        send({id:call.id,output:JSON.stringify(prepared)})
+        return
+      }
+    }
     const changes = job?.owns && trackFiles(root, job.owns, work)
     let outstanding: string[] = []
     let unresolved: string[] = []
@@ -625,6 +648,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         'task 写条款号、职责、对接方和可验边界，逐条覆盖。勿预设类型或协议。'
     if (coordinator && v.write && context)
       prompt += '\n全员可查原文。分工、普通约束用短句或等式，每条建议40字内。必需字段和复杂条件写全。'
+    if (coordinator && team.prompt) prompt += '\n' + team.prompt
     if (coordinator && v.write && proofLog.nodeScript && /精度|安全整数|精确|precision|safe integers?/i.test(goal + '\n' + requirements))
       prompt += '\n单项上限未必约束总计。多模块 CommonJS 合法输入须精确返回 Number 无法精确表达的整数时，必须单列 constraints，照此格式替换入口及全部相关公开字段，无后缀 ' +
         exactIntegerTag + ' {"module":"api.cjs","paths":["total","items.0.amount"]}。数组用具体下标，命名导出加 member。仅中间量超界、允许近似或规定舍入时不标。'
@@ -772,6 +796,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       if (codex) fs.unlinkSync(output)
       if (coordinator && planning === partition) {
         const doc = JSON.parse(result)
+        if (ordinary) team.check(doc.workers)
         doc.constraints = constraints(doc.constraints)
         integerTargets(doc.constraints, doc.workers.flatMap((worker:Member) => worker.files ?? []))
         if (comet) plannedMembers = doc.workers
@@ -905,6 +930,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       }
       if (failure) continue
       if (event.type === 'team') {
+        if (ordinary) team.check(event.workers)
         if (repair && (repair.workers.length !== event.workers.length || event.workers.some((w, i) =>
           w.name !== repair.workers[i].name || JSON.stringify(w.files) !== JSON.stringify(repair.workers[i].files))))
           throw Error('返工分配与原交付不匹配')
@@ -929,6 +955,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           builds = development(r, settings, id, briefs, (name, i) => routes.flags(name, position(name, i)), true)
         }
         canPrepare = !!overlap &&
+          (writers > 1 || team.mode !== 'open') &&
           reviewCapacity(assigned.get('verifier')!, controls.verifier.limit, limits, routes.capacity)
         if (roleContext) indexedTeam = event.workers
         for (const m of event.workers) live.members.add(m.name)

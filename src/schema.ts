@@ -14,6 +14,8 @@ const defaults = z.strictObject({
 const route = z.strictObject({
   platform: id.nullable().optional().describe('执行平台 ID，null 跟随默认'),
   swarmPlatforms: z.array(id).min(1).max(6).optional().describe('Swarm 工作成员按分工顺序轮换的平台'),
+  swarmWriters: z.union([z.literal('auto'),z.literal('open'),positive.max(6)]).optional()
+    .describe('普通开发作者数，open 自由分工，auto 按工作量选择，数字为固定人数'),
   fallback: z
     .union([id, z.literal(''), z.null()])
     .optional()

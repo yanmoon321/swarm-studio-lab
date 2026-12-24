@@ -68,6 +68,18 @@ agent-workflow delegate "按 SPEC.md 实现。运行 tsc --noEmit。运行 vites
 - `--probe node` 需要 `--sandbox-checks`。强制对本次受权交付的、Node 可直接加载的 JS 或 TS 函数做独立断言。支持 Node 原生类型擦除和显式文件扩展名，命名导出指定 `member`。不接受声明文件或需额外编译的 JSX。预期值、重放与新输入由同一验收门禁核对。
 - 仅当必验项正好是 `tsc --noEmit` 和 `vitest run`（类型检查也可写 `npx tsc --noEmit`）且启用只读依赖时，两者才分别在隔离沙箱并发执行，保留两份退出状态。Vitest 禁用磁盘缓存。其他检查按原顺序执行。此组合使用项目已安装的 TypeScript 和 Vitest 入口。
 
+### 可切换的作者人数
+
+普通开发委派可加 `--writers open`（默认，自由分工）、`--writers auto`（优先集中处理短任务）或 `--writers 1` 至 `--writers 6`（固定人数）。也可执行 `agent-workflow config set roles.build.swarmWriters auto` 设置本机偏好，通过 `agent-workflow config set roles.build.swarmWriters open` 回到开放分工。命令行优先，Comet、恢复会话、手工任务书与只读调查保留原调度。人数只计可写作者，不含协调者或独立验收者。运行中面板的 Add 可增加只读成员，不能借机扩大写入范围。
+
+如果调用方已经知道本次要交付的文件，可按文件重复传入 `--scope`。全体作者须逐一负责这份清单，任何增加、遗漏和交叉分配都会失败。举例，假设需求中已写明两个接口及其负责文件，且工作区已装好锁定依赖。
+
+```powershell
+agent-workflow delegate "完成 SPEC.md。运行 tsc --noEmit。运行 vitest run。" --write --writers auto --scope src/parse.ts --scope src/report.ts --context-file SPEC.md --repo-map --sandbox-checks --node-deps --probe node --host codex --platform codex --model gpt-6.2-sol --effort low
+```
+
+只有显式文件授权、干净源码映射、独立模块断言、必验命令和可逐行核对的短需求同时具备，才考虑免规划调用。当前范围为 1–6 份已有源码、合计最多 240 行，需求至多 4 KiB，最多 6 个单行条款，每条不超过 300 字。运行时用行号将完整原文绑定到验收表，原文仍经共享需求通道分发。授权来自调用方，文档里的文件名没有授权效力。复杂文档、指定成员平台、需要额外精度约束的 Node 脚本等回到模型分工。自动模式中的规模估计是启发式建议，固定人数和明确范围由运行时核对。必须多人开发时请选择固定人数或 open。
+
 ## 共享需求、返工与计量
 
 以下参数只影响当前调用。这里以已经核对、允许发给团队全部执行平台的需求文件为例。

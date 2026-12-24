@@ -63,6 +63,7 @@ export async function settings(r: Repo, args: string[]) {
       const previous = key.endsWith('.platform') ? resolveConfig(r, next) : undefined
       if (op === 'unset') delete next[key]
       else if (key.endsWith('.swarmPlatforms')) next[key] = value.split(',').map((p) => p.trim())
+      else if (key.endsWith('.swarmWriters')) next[key] = /^[1-6]$/.test(value) ? Number(value) : value
       else if (key === 'providers.codex.autoApproval' || key === 'preferences.autoReview') {
         if (value !== 'false' && (value !== 'true' || key === 'preferences.autoReview'))
           throw Error(key + ' 无效，请用 providers.codex.autoApproval true 或 false')
