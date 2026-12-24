@@ -360,7 +360,7 @@ export function capabilities(g: Grants) {
     capability(
       'run_selftest',
       (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
-        ' script on the selected source snapshot only. Offline, read-only, no installed packages, cwd /work. This does not replace independent checks.' +
+        ' script on the selected source snapshot only. Offline, read-only, no installed packages, use relative paths under the current directory. This does not replace independent checks.' +
         ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.' +
         (g.examples ? ' Pass {} to run typed examples for your assigned modules.' : '') +
         (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),

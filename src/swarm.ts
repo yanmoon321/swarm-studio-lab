@@ -2,7 +2,7 @@ import { connect, history } from './studio.js'
 import { evidence } from './swarm-evidence.js'
 import { prepareProbe, probeGuide } from './swarm-probe.js'
 import { prepareChecks } from './swarm-checks.js'
-import { draftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxProfile } from './swarm-sandbox.js'
+import { closeSandbox, draftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxVersion, sandboxProfile } from './swarm-sandbox.js'
 import { probeModule, nativeProbe } from './swarm-native-probe.js'
 import { nodeDependencies } from './swarm-deps.js'
 import { isolatedServer } from './swarm-isolated.js'
@@ -311,7 +311,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (builds?.split && workers.length)
     throw Error('自动拆分时不接受 --worker，如需指定分工请使用 --build 名称=任务书')
   const dir = file(base, id)
-  if (sandboxed && !recovery) save(file(dir, 'sandbox-checks'), 'bwrap-v1')
+  if (sandboxed && !recovery) save(file(dir, 'sandbox-checks'), sandboxVersion)
   if (!recovery) context?.remember(dir)
   const replay = replayCases(dir, recovery?.replay)
   const rows: Entry[] = []
@@ -1069,7 +1069,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   let done = false
   try {
     if (sandboxed && writing && (v.probe || proofLog.required.length))
-      warm = prewarmSandbox(cancelled.signal,Math.min(timeout*1000,3600000))
+      warm = prewarmSandbox(cancelled.signal,Math.min(timeout*1000,3600000), v.probe==='python'?'python3':'node', dependencies?.dir)
     const feed = createInterface({ input: socket, crlfDelay: Infinity })
     // A reset can reach readline after the async iterator has seen a failed event.
     feed.on('error', stop)
@@ -1252,7 +1252,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     live.close()
     socket.destroySoon()
     await Promise.all(pending)
-    await Promise.all([warm?.close(), ...[...servers.values()].map(server => server.close())])
+    try { await Promise.all([warm?.close(), ...[...servers.values()].map(server => server.close())]) }
+    finally { await closeSandbox() }
     if (done) {
       try {
         builds?.cleanup()

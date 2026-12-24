@@ -16,6 +16,7 @@ dependencies = [
  "tower-http",
  "ts-rs",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

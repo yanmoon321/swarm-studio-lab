@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual as equal } from 'node:util'
 import { templates } from './workspace.js'
+import { pythonSupervisor } from './swarm-python.js'
 import { sandboxRun } from './swarm-sandbox.js'
 import type { NodeDependencies } from './swarm-deps.js'
 import type { IntegerTarget, ProbeDiagnostic } from './swarm-probe.js'
@@ -132,7 +133,7 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
       ...(dependencies ? ['--allow-fs-read=/node_modules'] : []),
       '--frozen-intrinsics','--max-old-space-size=512','-e', guest]
     const res = await sandboxRun(root, command, timeout, signal,
-      JSON.stringify({id,calls}), 262144, dependencies)
+      python ? pythonSupervisor(id,calls) : JSON.stringify({id,calls}), 262144, dependencies)
     signal.throwIfAborted()
     if (res.code || res.trimmed) return fail('command',undefined,'退出码 ' + res.code)
     const covered = new Set<string>()

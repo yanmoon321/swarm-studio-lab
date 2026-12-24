@@ -16,3 +16,11 @@ uuid = {version="1",features=["v4"]}
 chrono = {version="0.4", default-features=false,features=["clock"]}
 fs2 = "0.4"
 ts-rs = {version="11", features=["serde-compat"]}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console",
+    "Win32_System_JobObjects", "Win32_System_Threading",
+    "Win32_System_SystemServices", "Win32_System_WindowsProgramming",
+] }

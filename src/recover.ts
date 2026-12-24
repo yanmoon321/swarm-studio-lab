@@ -7,7 +7,7 @@ import { swarm } from './swarm.js'
 import { collaborationEvidence, sharedRules } from './swarm-review.js'
 import { restoreCases } from './swarm-replay.js'
 import { restoreContext } from './swarm-context.js'
-import { restoreSandbox, sandboxPolicy, restoreProfile } from './swarm-sandbox.js'
+import { restoreSandbox, restoreProfile } from './swarm-sandbox.js'
 import { probeModule } from './swarm-native-probe.js'
 import { reviewTurn } from './swarm-isolation.js'
 import type { Entry } from '../web/protocol.js'
@@ -106,11 +106,14 @@ while (true) {
 const rules = source.flatMap((e) => (e.type === 'post' && sharedRules(e)) || [])
 // Only the original host's private policy can enable automatic execution.
 // User notes, model outputs and replay data never select a command runner.
-const recorded = source.some(e => e.type === 'work' && e.name === 'coordinator' &&
-  e.kind === 'read' && e.detail === sandboxPolicy)
-if (restoreSandbox(path.join(r.state,'swarm',sourceId), recorded)) args.push('--sandbox-checks')
-const profile = restoreProfile(path.join(r.state,'swarm',sourceId), source.flatMap(e =>
-  e.type === 'work' && e.name === 'coordinator' && e.kind === 'read' ? [e.detail] : []))
+const records = source.flatMap(e =>
+  e.type === 'work' && e.name === 'coordinator' && e.kind === 'read' ? [e.detail] : [])
+const policyDir = path.join(r.state,'swarm',sourceId)
+const policy = restoreSandbox(policyDir, records)
+if (policy) args.push('--sandbox-checks')
+// Old runs explicitly authorized bwrap. Never widen that authorization.
+if (policy === 'bwrap-v1') process.env.SWARM_SANDBOX_BACKEND = 'bwrap'
+const profile = restoreProfile(policyDir,records)
 if (profile?.deps) args.push('--node-deps')
 if (profile?.probe) args.push('--probe',profile.probe)
 if (profile?.tools) args.push('--isolated-tools',profile.tools)

@@ -8,6 +8,8 @@ mod publication;
 mod role_prompt;
 use control::{Action, Command, Input, Intent, Recovery, Work};
 mod store;
+#[cfg(windows)]
+mod sandbox_windows;
 use daemon::Session;
 use std::io::BufRead;
 use store::Activity;
@@ -854,6 +856,14 @@ impl Swarm {
 }
 
 fn main() -> std::io::Result<()> {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("sandbox-windows") {
+        let code = sandbox_windows::launch().unwrap_or_else(|_| {
+            eprintln!("Windows sandbox unavailable");
+            125
+        });
+        std::process::exit(code);
+    }
     if std::env::args().nth(1).as_deref() == Some("types") {
         print!("{}", store::bindings());
         return Ok(());

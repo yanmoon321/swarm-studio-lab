@@ -1,4 +1,4 @@
-// Only evaluated under Linux kernel isolation. The host keeps all expected
+// Only evaluated under OS kernel isolation. The host keeps all expected
 // values, the pass/fail decision, the archive and capabilities to itself.
 // The one-time frame id is consumed before loading any project module.
 'use strict'
@@ -9,14 +9,16 @@
   const { parse, stringify } = JSON
   const { hasOwn, keys, values, freeze } = Object
   const clone = structuredClone
+  const root = process.cwd()
+  const { join } = require('node:path')
   const { id, calls } = parse(fs.readFileSync(0, 'utf8'))
   const rows = []
   let kind
   try {
     for (const { name, member, args, pure, fields, shape } of calls) {
       kind = 'module'
-      const filename = '/work/' + name
-      if (fs.realpathSync(filename) !== filename || !fs.statSync(filename).isFile()) throw Error()
+      const filename = join(root, name)
+      if (fs.realpathSync.native(filename) !== filename || !fs.statSync(filename).isFile()) throw Error()
       kind = 'runtime'
       const api = require(filename)
       if (member !== undefined && !hasOwn(api, member)) { kind = 'module'; throw Error() }
