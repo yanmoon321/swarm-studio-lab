@@ -113,6 +113,7 @@ const profile = restoreProfile(path.join(r.state,'swarm',sourceId), source.flatM
   e.type === 'work' && e.name === 'coordinator' && e.kind === 'read' ? [e.detail] : []))
 if (profile?.deps) args.push('--node-deps')
 if (profile?.probe) args.push('--probe',profile.probe)
+if (profile?.tools) args.push('--isolated-tools',profile.tools)
 const commonJS = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) =>
   p.endsWith('.cjs') || (profile?.probe === 'node' && jsModule(p))) ? [e.files] : [])
 // A targeted revision still needs the original cross-module probe on retry.

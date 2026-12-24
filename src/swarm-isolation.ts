@@ -275,6 +275,21 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
       changes: [...targets].map(([path, original]) => [owners.get(path), path, original, accepted.get(path)]),
     }))
   }
+  // A source selection can never prove which other paths changed. Compare a
+  // fresh full Git view of this exact candidate to the seed and the private
+  // write set. Do not disclose unrelated, ignored or rejected path names.
+  async function publicationScope(root: string, observed: string) {
+    const publication = publicationDigest()
+    if (root !== candidate || submitted !== observed) throw Error('验收范围与当前候选不符')
+    const tree = treeId(root)
+    const after = await inspect(root, head)
+    const names = delta(baseline, after).sort()
+    if (candidate !== root || treeId(root) !== tree || publication !== publicationDigest() ||
+        submitted !== observed || names.length !== targets.size ||
+        names.some(name => !targets.has(name) || digest(root,name) !== accepted.get(name)))
+      throw Error('候选完整变更清单与写回范围不符')
+    return { turn, publication, names }
+  }
   function apply() {
     publicationDigest()
     function unchanged() {
@@ -314,6 +329,7 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     prepareReview,
     assemble,
     publicationDigest,
+    publicationScope,
     apply,
     clear,
     root(name: string) {

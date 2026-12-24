@@ -127,6 +127,9 @@ function receiptGate(opened: () => void, commands: Set<string>, intact: () => bo
       }
     },
     admitted: () => !closed && (serial || served),
+    assertDelivered() {
+      if (closed || invalid || !ready) throw Error('缺少本轮合并候选的完整接收凭据')
+    },
     submitted(text: string) {
       if (closed || (!serial && !served)) throw Error('尚未接收合并候选')
       const receipt = text + '\nmeasured-' + randomUUID()
