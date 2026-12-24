@@ -44,6 +44,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
   const closed=once(child,'close').catch(()=>{})
   const sessions=new Set<string>()
   let active='', buffer='',valid=true
+  let currentWindow:{used:number;size:number}|undefined
   let stopped=false
   const kill=()=>{
     if (!stopped && child.pid && child.exitCode===null && child.signalCode===null) {
@@ -84,6 +85,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
               field(config,'effort')?.currentValue!==task.effort||
               (!attested && field(config,'tools')?.currentValue!=='none')) throw denied()
           stop.throwIfAborted()
+          currentWindow=undefined
           active=sessionId
           buffer=''
           const result=await ctx.request(methods.agent.session.prompt,{
@@ -92,7 +94,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
           if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
           const reported=result._meta?.[usage]
           if (reported!==undefined && (!reported||typeof reported!=='object'||Array.isArray(reported))) throw denied()
-          return {text:buffer,usage:reported as Record<string,number>|undefined}
+          return {text:buffer,window:currentWindow,usage:reported as Record<string,number>|undefined}
         } finally {
           active=''
           buffer=''
@@ -109,7 +111,10 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
             buffer+=update.content.text
             if(Buffer.byteLength(buffer)>1024*1024)refuse()
             break
-          case 'agent_thought_chunk': case 'usage_update': case 'available_commands_update':
+          case 'usage_update':
+            if(active && sessionId===active)currentWindow={used:update.used,size:update.size}
+            break
+          case 'agent_thought_chunk': case 'available_commands_update':
           case 'session_info_update': case 'user_message_chunk': case 'notice':
             break
           case 'config_option_update': case 'current_mode_update':

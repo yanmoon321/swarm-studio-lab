@@ -1,7 +1,8 @@
+import { contextMeter, counters as fields } from './swarm-usage.js'
+
 // Measure locally observable intervals. A CLI turn can contain many model
 // requests. Tool intervals can overlap or nest (tool_call / command_execution).
 const tools = new Set(['tool_call', 'command_execution', 'file_change', 'mcp_tool_call', 'web_search', 'collab_tool_call'])
-const fields = ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens']
 
 type Item = {
   type?: string; id?: string; server?: string; tool?: string; status?: string; exit_code?: number
@@ -83,7 +84,15 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
     batch = undefined
   }
   let usage: Record<string, number> | undefined
+  const context = contextMeter()
+  function capture(counters: Record<string, number>) {
+    const valid = fields.filter(k => Number.isSafeInteger(counters[k]) && counters[k] >= 0)
+    usage = valid.length ? Object.fromEntries(valid.map(k => [k, counters[k]])) : undefined
+  }
   return {
+    sample: context.sample,
+    // A single envelope arrives on exit. It has no separate completion clock.
+    envelope: capture,
     launch() { start = clock() },
     spawned() { spawned = clock() - start },
     observe(event: unknown) {
@@ -95,10 +104,7 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
       if (type === 'thread.started') thread ??= at
       if (type === 'turn.completed') {
         completed = at
-        if (counters) {
-          const valid = fields.filter(k => Number.isSafeInteger(counters[k]) && counters[k] >= 0)
-          if (valid.length) usage = Object.fromEntries(valid.map(k => [k, counters[k]]))
-        }
+        if (counters) capture(counters)
       }
       if (!item?.type || (type !== 'item.started' && type !== 'item.completed')) return
       const tool = tools.has(item.type)
@@ -166,6 +172,7 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
       return {
         prepareMs: start - received, spawnMs: spawned, threadMs: thread, firstItemMs: first,
         firstToolMs: action, completedMs: completed, elapsedMs, usage,
+        ...(detailed ? context.summary(usage) : {}),
         pairedToolItems: calls, openToolItems: active.size, toolUnionMs: all.elapsed(),
         drainMs: completed === undefined ? undefined : elapsedMs - completed,
         ...(detailed && (calls || unmatched || active.size) ? { toolStats: {

@@ -119,7 +119,15 @@ export function isolatedTurn(task: Resource, signal: AbortSignal) {
       }
       if (method === 'thread/tokenUsage/updated') {
         match(p.turnId)
-        usage = counters(dict(p.tokenUsage).total)
+        const snapshot = dict(p.tokenUsage)
+        usage = counters(snapshot.total)
+        if (task.sample) {
+          // A missing step invalidates only the breakdown. The final total
+          // stays subject to the existing strict app-server checks.
+          let last
+          try { last = counters(snapshot.last) } catch { /* unavailable */ }
+          task.sample({usage:last,total:usage})
+        }
         return
       }
       if (method !== 'item/started' && method !== 'item/completed') return

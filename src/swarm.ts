@@ -21,6 +21,7 @@ import { collaborationEvidence, exactIntegerTag, impactBrief, integerTargets, ne
 import { briefPost, developerInbox, indexedBoard, readCursor, readReceipts, sharedContext, turnBoard } from './swarm-context.js'
 import { writerSessions } from './swarm-session.js'
 import { callMetrics } from './swarm-metrics.js'
+import { agyIncrement, agyReport } from './swarm-usage.js'
 import type { Entry } from '../web/protocol.js'
 import { constraints } from './swarm-contract.js'
 import { recoverRoot } from './swarm-isolation.js'
@@ -162,7 +163,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--draft-checks] [--prepared-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--draft-checks] [--prepared-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -177,6 +178,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       write: { type: 'boolean' },
       'context-file': { type: 'string' },
       'reuse-session': { type: 'boolean' },
+      'reuse-agy-session': { type: 'boolean' },
       'overlap-review': { type: 'boolean' },
       'compact-startup': { type: 'boolean' },
       'windows-mxc': { type: 'boolean' },
@@ -240,6 +242,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (delegate && !settings) throw Error('自动委派需要已接入的项目')
   const writing = !!(v.write || v.build)
   const ordinary = delegate && v.write && !linked && !recovery
+  if (v['reuse-agy-session'] && !ordinary) throw Error('--reuse-agy-session 仅用于普通 delegate --write')
   if ((v.writers !== undefined || v.scope) && !ordinary) throw Error('--writers 和 --scope 仅用于普通 delegate --write')
   const sandboxed = !!v['sandbox-checks']
   if (sandboxed && !writing && !recovery) throw Error('--sandbox-checks 只适用于独立开发副本')
@@ -264,7 +267,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (!fs.existsSync(binary))
     throw Error('缺少适用于本机操作系统的 Swarm 引擎，在源码目录运行 npm run build:swarm')
   const id = recovery?.id ?? randomUUID()
-  const sessions = writerSessions(id, !!v['reuse-session'])
+  const sessions = writerSessions(id, !!v['reuse-session'], !!v['reuse-agy-session'])
   const cursors = new Map<string, number>()
   const context = v['context-file'] === undefined ? recovery?.context : sharedContext(r.root, v['context-file'])
   const mapped = !!v['repo-map']
@@ -272,7 +275,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (mapped && !opening) throw Error('--repo-map 需要 delegate --write --context-file')
   const isolated = v['isolated-tools']
   if (isolated !== undefined && ((isolated !== 'review' && isolated !== 'all') || !v.probe || !sandboxed ||
-      (!recovery && (!opening || !mapped || !v.scope?.length)) || (isolated === 'all' && v['reuse-session'])))
+      (!recovery && (!opening || !mapped || !v.scope?.length)) || (isolated === 'all' && (v['reuse-session'] || v['reuse-agy-session']))))
     throw Error('--isolated-tools review|all 需要 --scope、--repo-map、--context-file、--sandbox-checks 和 --probe。all 使用新线程，不能续接旧会话')
   if ((v['draft-checks'] || v['prepared-review']) && (!ordinary || isolated !== 'all'))
     throw Error('写后检查和预备反例需要全员受限工具及独立开发副本')
@@ -881,6 +884,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           const task:Resource = {
             model:route.model!, effort, role:call.name, prompt, tools,
             schema:coordinator ? planning : deep ? reviewSchema : concise ? completion : reply,
+            sample:meter?.sample,
             observe:row => receive!(JSON.stringify(row) + '\n'),
             writer:!!job,repair:!!repair || !!recovery || !!job && job.attempts !== 1,
             protect:[...(context ? [context.name]:[]),...(adapters?.files ?? []),
@@ -959,9 +963,19 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       scope.candidate?.assertDelivered()
       scope.candidate?.close()
       native?.assertIdle()
+      const agy = !restricted && route.provider === 'agy'
+      if (agy && (meter || session)) {
+        const report = agyReport(stdout)
+        if (code === 0) session?.observeAgy(report)
+        if (report && (!resumed || session?.agyPrevious?.id === report.id)) {
+          const usage = agyIncrement(report, session?.agyPrevious)
+          if (usage) meter?.envelope(usage)
+        }
+      }
       if (meter) work({ kind: 'run', detail: '调用统计 ' + JSON.stringify({
         id: call.id, code, resumed, promptBytes: Buffer.byteLength(prompt), ...meter.finish(true),
-        ...(resumed ? { usageScope: 'raw-resumed-thread' } : {}),
+        ...(agy ? { usageScope: 'agy-turn-delta', usageBasis:'agy-excludes-cache-reads' }
+          : resumed ? { usageScope: 'raw-resumed-thread' } : {}),
       }) })
       const changedAfterRead = changes?.()
       // A shell edit without a file_change can outlive the CLI invocation.

@@ -1,3 +1,4 @@
+import { plusUsage, type Sample } from './swarm-usage.js'
 import { isDeepStrictEqual } from 'node:util'
 import { visit } from 'jsonc-parser'
 import { z } from 'zod'
@@ -19,6 +20,7 @@ export type Resource = {
   writer?: boolean
   repair?: boolean
   protect?: readonly string[]
+  sample?: Sample
   observe(row: object): void
 }
 
@@ -29,7 +31,7 @@ export type Frame = {
   prompt:string
   history:Exchange[]
 }
-export type Answer = {text:string; usage?:Record<string,number>}
+export type Answer = {text:string; usage?:Record<string,number>; window?:{used:number;size:number}}
 export type Ask = (frame:Frame, signal:AbortSignal) => Promise<Answer>
 
 const envelope = z.union([
@@ -65,18 +67,6 @@ function response(text:string) {
   return parsed
 }
 
-function accumulate(total:Record<string,number>, step:Record<string,number>) {
-  const keys=['input_tokens','cached_input_tokens','cache_write_input_tokens','output_tokens','reasoning_output_tokens']
-  if (!Number.isSafeInteger(step.input_tokens) || !Number.isSafeInteger(step.output_tokens) ||
-      (step.cached_input_tokens??0)+(step.cache_write_input_tokens??0)>step.input_tokens ||
-      (step.reasoning_output_tokens??0)>step.output_tokens) throw Error('无效的调用计量')
-  for (const [key,n] of Object.entries(step)) {
-    const next=(total[key]??0)+n
-    if (!keys.includes(key)||!Number.isSafeInteger(n)||n<0||!Number.isSafeInteger(next)) throw Error('无效的调用计量')
-    total[key]=next
-  }
-}
-
 export function exchange(task:Resource, stop:AbortSignal) {
   const memory=observations({author:!!task.writer,repair:task.repair,protect:task.protect})
   const tools = new Map(task.tools.map(t=>[t.name,t]))
@@ -93,7 +83,7 @@ export function exchange(task:Resource, stop:AbortSignal) {
     async run(ask:Ask) {
       if (used) throw Error('受限调用不能跨轮复用')
       used=true
-      const usage:Record<string,number>={}
+      let usage:Record<string,number>|undefined
       let billed=true
       task.observe({type:'thread.started'})
       try {
@@ -104,7 +94,8 @@ export function exchange(task:Resource, stop:AbortSignal) {
           const answer=await ask(message,stop)
           stop.throwIfAborted()
           if (!answer.usage) billed=false
-          else accumulate(usage,answer.usage)
+          else usage=plusUsage(usage,answer.usage)
+          task.sample?.({usage:answer.usage,window:answer.window})
           if (typeof answer.text!=='string'||Buffer.byteLength(answer.text)>1024*1024) throw Error('受限回复过长或为空')
           let result
           try { result=response(answer.text) }
