@@ -141,7 +141,7 @@ export function needsModuleProbe(files: string[][], nodeScript: boolean) {
   return nodeScript && new Set(files.flat().filter(p => p.endsWith('.cjs'))).size >= 2
 }
 
-export function reviewInstructions(rules: string[], probe?: string, requirements = '') {
+export function reviewInstructions(rules: string[], probe?: string, requirements = '', measured = false) {
   const precise = /精度|安全整数|精确|舍入|precision|safe integers?|rounding|exact (?:sum|integer)/i
     .test([requirements, ...rules].join('\n'))
   const ids = rules.map((_, i) => 'K' + (i + 1)).join('、')
@@ -151,7 +151,10 @@ export function reviewInstructions(rules: string[], probe?: string, requirements
         ? '按精度和舍入规则逐项断言调用方读到的累计值、中间值和抵消后小值。已知误差须有可重放反例。合法输入失精不得以披露限制代替修复，类型硬冲突报受阻。'
         : '逐项核对调用方实际读到的值和类型，已知错误须有可重放反例。约束硬冲突报受阻。') +
       '缺陷附复现定向退回，禁改实现。',
-    '通过时 checks 覆盖 ' + ids + '。id 用原编号，passed 布尔值。单行短写 expected 预期、observed 实测（各≤300字）、method 独立方法和具体输入（≤180字）。值或等式优先，勿只写通过或抄约束。系统自动附表，message 仅结论与必要交付依据。退回或受阻可用空 checks。'
+    measured
+      ? '运行时会在最终 message 前自动添加 A1: 成员、文件、命令、样本实测和对应需求，不用复述。通过须 approved=true，findings 逐项覆盖 ' + ids +
+        '。method 写独立检查方法和具体输入（≤180字），observed 写对应实测值或静态证据（≤300字），每格单行。严禁重复或只写通过。退回或受阻 approved=false，findings=null。'
+      : '通过时 checks 覆盖 ' + ids + '。id 用原编号，passed 布尔值。单行短写 expected 预期、observed 实测（各≤300字）、method 独立方法和具体输入（≤180字）。值或等式优先，勿只写通过或抄约束。系统自动附表，message 仅结论与必要交付依据。退回或受阻可用空 checks。'
   ]
   if (probe) prompt.push(probe)
   return prompt.join('\n')

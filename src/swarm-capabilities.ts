@@ -20,6 +20,8 @@ type Grants = {
   assert?: boolean
   privateDir: string
   checkRead?: () => void
+  prepareCases?: boolean
+  draft?: {run: (signal: AbortSignal) => Promise<unknown>; invalidate: () => void}
   language: 'node' | 'python'
 }
 const string = z.string()
@@ -121,7 +123,31 @@ export function capabilities(g: Grants) {
       ),
     )
   }
-  if (g.early && g.candidate)
+  const spec = z.strictObject({
+    module: string,
+    member: string.optional(),
+    args: z.array(z.unknown()),
+    expect: z.record(string, z.unknown()),
+    keys: z.array(string).optional(),
+    pure: z.boolean().optional(),
+  })
+  // Never run an early plan, share it with the developer, or accept it as
+  // evidence. The verifier receives the full merge before a separate assertion
+  // call can consume this private, ordered batch. Do not silently drop cases.
+  const batch = z.array(spec).min(1).max(16)
+  let pendingBatch: string | undefined
+  if (g.prepareCases) {
+    if (!g.assert || !g.candidate || !g.early || !g.checkRead) throw Error('缺少预备验收通道')
+    tools.push(capability('swarm_candidate',
+      'Submit independent cases before seeing the merge. Wait for the full candidate. After review call swarm_assert with empty arguments to execute this batch.',
+      z.strictObject({ cases:batch }), ({cases},signal) => {
+        const json = JSON.stringify(cases)
+        if (pendingBatch !== undefined || Buffer.byteLength(json) > 32768)
+          throw Error('重复或过大的预备样本')
+        pendingBatch = json
+        return channel(g.candidate!, 'swarm_candidate', {}, signal)
+      }))
+  } else if (g.early && g.candidate)
     tools.push(
       capability(
         'swarm_candidate',
@@ -131,27 +157,23 @@ export function capabilities(g: Grants) {
       ),
     )
   if (g.assert && g.candidate) {
-    const spec = z.strictObject({
-      module: string,
-      member: string.optional(),
-      args: z.array(z.unknown()),
-      expect: z.record(string, z.unknown()),
-      keys: z.array(string).optional(),
-      pure: z.boolean().optional(),
-    })
     let sequence = Promise.resolve()
     tools.push(
       capability(
         'swarm_assert',
-        'Test an ordered batch of new independent cases against the merged modules, in a read-only offline sandbox.',
-        z.strictObject({ cases: z.array(spec).min(1).max(16) }),
+        g.prepareCases
+          ? 'First call with {} to run your pending batch on the received candidate. Only then supply cases to run additional batches.'
+          : 'Test an ordered batch of new independent cases against the merged modules, in a read-only offline sandbox.',
+        z.strictObject({ cases: g.prepareCases ? batch.optional() : batch }),
         ({ cases }, signal) => {
           // A turn may request multiple batches concurrently. Admit none before
           // receipt, then preserve their order on the one-at-a-time probe.
           g.checkRead?.()
-          const result = sequence.then(() =>
-            channel(g.candidate!, 'swarm_assert', { json: JSON.stringify(cases) }, signal),
-          )
+          const json = cases ? JSON.stringify(cases) : pendingBatch
+          if (!json || (pendingBatch && cases) || (g.prepareCases && pendingBatch === undefined))
+            throw Error('首次实测须执行原预备批次，后续调用须补充新样本')
+          if (pendingBatch) pendingBatch = ''
+          const result = sequence.then(() => channel(g.candidate!, 'swarm_assert', {json}, signal))
           sequence = result.then(
             () => {},
             () => {},
@@ -193,7 +215,7 @@ export function capabilities(g: Grants) {
       'edit_source',
       'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.',
       z.strictObject({ edits: z.array(change).min(1).max(12) }),
-      async ({ edits }) => {
+      async ({ edits }, signal) => {
         if (testing) throw Error('自测进行中，不能改动源码')
         const names = edits.map((e) => e.file)
         if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
@@ -227,7 +249,12 @@ export function capabilities(g: Grants) {
           initial.set(name, body)
           work({ kind: 'write', detail: '已更新负责文件', file: name })
         }
-        return JSON.stringify({ applied: true, files: names })
+        if (!g.draft) return JSON.stringify({ applied: true, files: names })
+        testing = true
+        try {
+          const publicTests = await g.draft.run(signal)
+          return JSON.stringify({applied:true, files:names, publicTests})
+        } finally { testing = false }
       },
     ),
   )
@@ -252,6 +279,7 @@ export function capabilities(g: Grants) {
             ? ['python3', '-B', '-S', '-']
             : ['node', '--permission', '--allow-fs-read=/work', '--no-warnings', '--input-type=module', '-']
           const result = await sandboxRun(snapshot, command, 30000, signal, script, 4096)
+          if (result.code) g.draft?.invalidate()
           work({
             kind: result.code ? 'error' : 'result',
             detail: '作者自测 · 退出码 ' + result.code + ' · ' + result.ms + ' ms',
