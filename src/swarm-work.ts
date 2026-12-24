@@ -10,15 +10,41 @@ type Emit = (event: Work) => void
 
 // Never publish provider output, tool arguments or reasoning. The two kinds of
 // free text allowed on the board are explicit messages and scoped file edits.
-const secret =
-  /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|密码|密钥|凭据)\s*["']?\s*[:=]|(?:bearer\s+|sk-|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-)[\w.-]{10,}|:\/\/[^/\s]+:[^/\s]+@|https?:\/\/127\.0\.0\.1:\d+\/(?:(?:candidate|proof)\/)?[\da-f-]{36}|[\w+/=-]{64,}/i
+const credential =
+  /(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|authorization|cookie|private[_-]?key|密码|密钥|凭据)(?:\s*["'])?\s*[:=：]|(?:bearer\s+|sk-|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-)[\w.-]{10,}|:\/\/[^/\s]+:[^/\s]+@|https?:\/\/127\.0\.0\.1:\d+\/(?:(?:candidate|proof)\/)?[\da-f-]{36}|(?:^|[^\w-])eyJ[\w-]+\.[\w-]+\.[\w-]+/i
+
+// A slash-separated list of field names, a source path and a camelCase
+// identifier can all exceed 64 bytes. Preserve recognizable names, not
+// arbitrary encoded payloads. Check explicit credential markers first.
+function sensitive(text: string) {
+  if (credential.test(text)) return true
+  for (const match of text.matchAll(/[\w+/-]{62,}={0,2}/g)) {
+    const value = match[0]
+    if (value.length < 64) continue
+    if (/^[a-f0-9]+$/i.test(value)) {
+      // A bare hex string could itself be a key. Only a labeled digest of
+      // the right size is unambiguous enough for a report.
+      const label = text.slice(Math.max(0, match.index - 40), match.index)
+      const bits = /\bsha[-_]?(256|384|512)["']?\s*[:=：]?\s*["']?$/i.exec(label)?.[1]
+      if (bits && Number(bits) === value.length * 4) continue
+      return true
+    }
+    // Only allow a sequence of identifier words. Opaque runs, case noise,
+    // padding, encoded bytes and long numeric fields stay private.
+    const words = value.split(/[-_/]+|(?<=[a-z])(?=[A-Z])/)
+    if (words.length < 2 || words.length * 3 > value.length ||
+        words.some(word => word.length > 48 ||
+          !/^(?:[a-z]+|[A-Z][a-z]+|[A-Z]+)?[0-9]{0,4}$/.test(word))) return true
+  }
+  return false
+}
 const pem = /-----BEGIN [^\r\n]*PRIVATE KEY-----/i
 const withheld = '[已隐藏敏感内容]'
 export function safeMessage(text: string) {
   if (pem.test(text)) return withheld
   return text
     .split(/\r?\n/)
-    .map((line) => (secret.test(line) ? withheld : line))
+    .map((line) => (sensitive(line) ? withheld : line))
     .join('\n')
 }
 
@@ -205,7 +231,7 @@ function read(root: string, rel: string) {
     if (!stat) return null
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 96 * 1024) return
     const data = fs.readFileSync(src, 'utf8')
-    if (/[\0\u001b\ufffd]/.test(data) || pem.test(data) || secret.test(data)) return
+    if (/[\0\u001b\ufffd]/.test(data) || pem.test(data) || sensitive(data)) return
     return data
   } catch {
     // Telemetry must never compromise a delivery when the file is unavailable.
@@ -279,7 +305,7 @@ function diff(rel: string, before: string | null, after: string | null) {
 
 export function safeRelativePath(rel: string) {
   return (
-    !!rel && !protectedPath.test(rel) && !secret.test(rel) &&
+    !!rel && !protectedPath.test(rel) && !sensitive(rel) &&
     !/[:\r\n\0\\]/.test(rel) && !rel.startsWith('/') &&
     !rel.split('/').includes('..') && path.posix.normalize(rel) === rel
   )
@@ -302,6 +328,7 @@ export function sourceView(root: string, files: string[], limit: number,
     if (!sourcePath(rel)) return
     const value = snapshots ? snapshots.get(rel) : read(root, rel)
     if (typeof value !== 'string' || Buffer.byteLength(value) > limit ||
+        (snapshots && (pem.test(value) || sensitive(value))) ||
         /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)) return
     data.push([rel, value])
   }
