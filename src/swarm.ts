@@ -3,10 +3,11 @@ import { evidence } from './swarm-evidence.js'
 import { prepareProbe, probeGuide } from './swarm-probe.js'
 import { prepareChecks } from './swarm-checks.js'
 import { draftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxProfile } from './swarm-sandbox.js'
-import { jsModule, nativeProbe } from './swarm-native-probe.js'
+import { probeModule, nativeProbe } from './swarm-native-probe.js'
 import { nodeDependencies } from './swarm-deps.js'
 import { isolatedServer } from './swarm-isolated.js'
-import { capabilities, checkToolScope } from './swarm-capabilities.js'
+import { bindEntries } from './swarm-entries.js'
+import { capabilities, checkToolScope, reviewInventory } from './swarm-capabilities.js'
 import { delivery, measurements } from './swarm-measurement.js'
 import { directPlan, teamPolicy } from './swarm-team.js'
 import { candidateGate, serialGate } from './swarm-gate.js'
@@ -77,11 +78,12 @@ const inspectionSchema = (comet: boolean) => object({
 type Recovery = {
   context?: ReturnType<typeof sharedContext>
   dependencies?: string
+  entryDigest?: string
   previous: string
   sourceId: string
   candidateTurn?: number
   rules: string[]
-  commonJS: string[][]
+  probeGroups: string[][]
   replay: unknown[]
   mode: 'retry' | 'restore'
   workers: Member[]
@@ -156,7 +158,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node] [--isolated-tools review|all] [--draft-checks] [--prepared-review]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--draft-checks] [--prepared-review]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -176,6 +178,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       'windows-mxc': { type: 'boolean' },
       'sandbox-checks': { type: 'boolean' },
       'isolated-tools': { type: 'string' },
+      'probe-entry': { type: 'string', multiple: true },
       'prepared-review': { type: 'boolean' },
       'draft-checks': { type: 'boolean' },
       'node-deps': { type: 'boolean' },
@@ -235,7 +238,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if ((v.writers !== undefined || v.scope) && !ordinary) throw Error('--writers 和 --scope 仅用于普通 delegate --write')
   const sandboxed = !!v['sandbox-checks']
   if (sandboxed && !writing && !recovery) throw Error('--sandbox-checks 只适用于独立开发副本')
-  if (v.probe !== undefined && v.probe !== 'node') throw Error('--probe 需要 node')
+  if (v.probe !== undefined && v.probe !== 'node' && v.probe !== 'python') throw Error('--probe 需要 node 或 python')
   if ((v['node-deps'] || v.probe) && (!sandboxed || (!recovery && !(delegate && v.write && !linked))))
     throw Error('依赖与模块断言需要 delegate --write --sandbox-checks')
   const dependencies = v['node-deps'] ? nodeDependencies(r.root) : undefined
@@ -268,6 +271,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     throw Error('--isolated-tools review|all 需要 --scope、--repo-map、--context-file、--sandbox-checks 和 --probe。all 使用新线程，不能续接旧会话')
   if ((v['draft-checks'] || v['prepared-review']) && (!ordinary || isolated !== 'all'))
     throw Error('写后检查和预备反例需要全员受限工具及独立开发副本')
+  if (v['probe-entry'] && !isolated) throw Error('只读独立入口需要受限验收工具')
   if (v['prepared-review'] && !v['overlap-review']) throw Error('预备反例需要 --overlap-review')
   let direct = false
   let planFiles: ReturnType<typeof planView>
@@ -295,13 +299,12 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const roleContext = !!(v['role-context'] && delegate && v.write && context && !comet && !recovery)
   let indexedTeam: Member[] | undefined
   let rules = recovery?.rules ?? []
-  const commonJS = recovery?.commonJS ?? repair?.allFiles.filter(g => g.some(p => p.endsWith('.cjs'))) ?? []
+  const probeGroups = recovery?.probeGroups ?? repair?.allFiles.filter(g => g.some(p => p.endsWith('.cjs'))) ?? []
   let builds = v.build && settings ? development(r, settings, id, v.build, routes.flags) : undefined
   if (builds?.split && workers.length)
     throw Error('自动拆分时不接受 --worker，如需指定分工请使用 --build 名称=任务书')
   const dir = file(base, id)
   if (sandboxed && !recovery) save(file(dir, 'sandbox-checks'), 'bwrap-v1')
-  const profile = !recovery && sandboxProfile(dir, dependencies, v.probe, isolated)
   if (!recovery) context?.remember(dir)
   const replay = replayCases(dir, recovery?.replay)
   const rows: Entry[] = []
@@ -321,8 +324,11 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       throw Error('受限工具需要覆盖授权范围的干净源码快照')
     checkToolScope(r.root, planFiles.files)
   }
+  const adapters = bindEntries(r.root,v['probe-entry'],v.probe,recovery ? probeGroups.flat() : team.scope,
+    planFiles?.files,recovery?.entryDigest)
+  const profile = !recovery && sandboxProfile(dir, dependencies, v.probe, isolated, adapters?.policy)
   const partition = partitionSchema(linked,team.fixed)
-  if (repair) save(path.join(dir, 'probe-scope.json'), JSON.stringify(commonJS))
+  if (repair) save(path.join(dir, 'probe-scope.json'), JSON.stringify(probeGroups))
   const planning = v.write || builds?.split ? partition : plan
   save(path.join(dir, 'plan.json'), JSON.stringify(planning))
   save(path.join(dir, 'reply.json'), JSON.stringify(reply))
@@ -430,19 +436,22 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     let prompt = job ? builds!.prompt(job) + '\n' + call.prompt : call.prompt
     const review = call.name === 'verifier' && (writing || !!recoveryRoot || !!rules.length)
     const deep = review && rules.length > 0
+    const inventory = restricted && review && builds ? reviewInventory() : undefined
     const diagnostics: string[] = []
     const required = review ? replay.list() : []
     if (review) replay.assertReady()
-    const targets = deep ? integerTargets(rules, commonJS.flat()) : []
+    const targets = deep ? integerTargets(rules, probeGroups.flat()) : []
     const mandatory = !!(targets.length || required.length || (review && v.probe))
-    if (review && v.probe && !commonJS.flat().some(jsModule))
-      throw Error('缺少独立断言所需的 JS 或 TS 模块')
+    if (review && v.probe && !probeGroups.flat().some(p => probeModule(p,v.probe)))
+      throw Error('缺少独立断言所需的 ' + v.probe + ' 模块')
     if (mandatory && (!deep || route.provider === 'agy' || route.provider === 'copilot'))
       throw Error('当前验收平台无法在原只读权限下执行必需的独立断言或失败重放')
-    const needsProbe = deep && (mandatory || needsModuleProbe(commonJS, proofLog.nodeScript))
+    if (review && v.probe === 'python' && needsModuleProbe(probeGroups,proofLog.nodeScript))
+      throw Error('不能用 Python 断言替代必需的 CommonJS 验收')
+    const needsProbe = deep && (mandatory || needsModuleProbe(probeGroups, proofLog.nodeScript))
     if (review && (needsProbe || (!sandboxed && proofLog.required.length)) && (route.provider === 'agy' || route.provider === 'copilot'))
       throw Error('验收平台在当前只读权限下缺少检查通道，不能核实必验项')
-    const makeProbe = () => prepareProbe(dir, root, commonJS.flat(), proofLog.probe,
+    const makeProbe = () => prepareProbe(dir, root, probeGroups.flat(), proofLog.probe,
       d => diagnostics.push(replay.record(d)), required, targets, !codex)
     let probe = scope.probe = needsProbe && !early && !sandboxed ? makeProbe() : undefined
     const schema = path.join(dir, coordinator ? 'plan.json' : deep ? 'inspection.json' : 'reply.json')
@@ -452,7 +461,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       if (!failure) send({ id: call.id, work })
     }
     const native = scope.native = needsProbe && sandboxed ? nativeProbe(root,
-      v.probe ? commonJS.flat() : commonJS.flat().filter(p => p.endsWith('.cjs')), targets, required,
+      v.probe ? probeGroups.flat() : probeGroups.flat().filter(p => p.endsWith('.cjs')), targets, required,
       (ok, error) => {
         proofLog.probe(ok)
         if (error) {
@@ -460,7 +469,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           diagnostics.push(detail)
           work({kind:'error',detail})
         }
-      }, Math.min(timeout,55)*1000, cancelled.signal, dependencies) : undefined
+      }, Math.min(timeout,55)*1000, cancelled.signal, dependencies, v.probe, {entries:adapters?.entries}) : undefined
     const submit = native && (async (json:string, signal:AbortSignal) => {
       if (codex && !scope.gate?.admitted()) throw Error('须先读取合并候选')
       work({kind:'test',detail:'独立样本 · 只读无网沙箱启动'})
@@ -533,12 +542,16 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         if (audit.names.length) checkToolScope(root, audit.names)
         reviewedPublication = audit.publication
         ledger?.bind(audit.publication,audit.names)
+        const omitted = inventory!.bind(audit.names,merged)
+        if (omitted.length) lines.push('此次候选未附全部修改后的源码。批准前必须用 read_source 读完以下每个合并文件的全文（可分批）。' +
+          '预备阶段的原文、路径和作者报告不算本轮交付内容。' + JSON.stringify(omitted))
         const tag = '第 ' + audit.turn + ' 轮 · ' + audit.publication.slice(0,24)
         work({kind:'review',detail:'全量写回清单已核对 · ' + audit.names.length + ' 项 · ' + tag})
         lines.push('运行时独立核对 · ' + tag +
           '。对比整个候选与初始副本，已跟踪与非忽略新增文件的全部变化和实际写回清单一致，无越权路径。' +
           '以下为完整变化路径，不受源码筛选限制，未列路径不会写回。' + JSON.stringify(audit.names))
       }
+      adapters?.check(root)
       if (native && required.length) {
         work({kind:'test',detail:'失败用例复验 · ' + required.length + ' 组'})
         lines.push(await native.replay())
@@ -621,13 +634,14 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       prompt += '\n本轮只派发相关作者，仍须按原要求复测全部模块与验收项。发现其他文件需改时报告受阻及依赖，主会话可用 --replan 重新分工。'
     const nativeGuide = native && probeGuide(!!targets.length, false,
       '只经独立沙箱实测自拟反例，勿在命令行运行项目。每批需全新实参组合。' +
-      (staged ? '首步 swarm_candidate 的 cases 填反例对象数组。收取完整候选后调用 swarm_assert({}) 实测原批次，不重复填写。再补测才传新 cases。' :
+      (staged ? '首步 swarm_candidate 的 cases 填反例对象数组。收取完整候选后调用 swarm_assert({}) 实测原批次，不重复填写。arities 依次列出各例实参数量。有疑问用 inspect_case({index}) 按序号核对实参。再补测才传新 cases。' :
         restricted ? '收到完整候选后才能调用 swarm_assert，cases 直接填反例对象数组。' :
         codex ? (early ? '公开接口明确可在同一 functions.exec 中 await 获取候选后紧接着执行 ' : '执行 ') +
         'text((await tools.mcp__aw_swarm__swarm_assert({json:JSON.stringify(cases)})).content[0].text)。' :
-        '执行 node "' + cli.replaceAll('\\','/') + '" swarm-assert \'JSON\'，仅替换 JSON。'))
+        '执行 node "' + cli.replaceAll('\\','/') + '" swarm-assert \'JSON\'，仅替换 JSON。'), v.probe === 'python')
     if (deep) prompt += '\n' + reviewInstructions(rules, nativeGuide ??
       (early && needsProbe ? probeGuide(!!targets.length) : probe?.instruction), goal + '\n' + requirements, !!ledger)
+    if (deep && adapters) prompt += '\n' + adapters.guide
     if (deep && comet) prompt += '\n' + comet.instruction
     if (!coordinator)
       prompt +=
@@ -755,6 +769,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       if (/精度|安全整数|精确|precision|safe integers?/i.test(goal + '\n' + requirements + '\n' + rules.join('\n')))
         prompt += '\n精确汇总或转换须独立精算并逐项断言最终公开值，按精度和舍入规则测合法单项、中间值、合计末位失真和抵消后小值。有损修复，预期禁降精度，类型硬冲突报受阻。'
     }
+    if (restricted && job) prompt += '\n已有自测只需用 run_selftest({reuse:true}) 原样复跑。断言有误可带 before 和 after 唯一替换一处，勿降低验收标准。'
     if (deep)
       prompt += '\n差异逐行审阅，缺失补读。' + (early ? '' : '接口和类型已明确可首批并测独立断言。') +
         (ledger ? '逐项验算，具体输入与实测在 findings 各写一次。message 仅结论与风险。' :
@@ -766,7 +781,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       const limit = builtin(route.provider)?.prompt === undefined ? Infinity : argumentPromptLimit - prompt.length - 1
       prompt = context.prefix(root, resumed, limit) + '\n' + prompt
     }
-    const files = planFiles?.files ?? commonJS.flat()
+    const files = planFiles?.files ?? [...new Set([...probeGroups.flat(),...(adapters?.files ?? [])])]
     if (restricted) {
       checkToolScope(root, files)
       prompt += '\n仅可查阅以下选中源码，按需用 read_source 补查，无法核实请报告受阻。' + JSON.stringify(files)
@@ -809,8 +824,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         if (job && server.pid) builds!.started(job,server.pid)
         meter?.spawned()
         const tools = capabilities({root, files, owns:job?.owns, work, mailbox:access?.url,
-          candidate:scope.candidate?.url, early, assert:!!submit, privateDir:dir, language:'node',
-          draft:scheduled ?? draft, prepareCases:staged,
+          candidate:scope.candidate?.url, early, assert:!!submit, privateDir:dir, language:v.probe === 'python' ? 'python' : 'node',
+          draft:scheduled ?? draft, prepareCases:staged, received:inventory?.receive,
+          modules:submit && adapters ? [...new Set([...probeGroups.flat().filter(p => probeModule(p,v.probe)),...adapters.files])] : undefined,
+          inspect:staged ? native?.inspect : undefined,
           checkRead:early ? () => scope.gate!.assertDelivered() : undefined})
         try {
           stdout = await server.run({
@@ -956,6 +973,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         result = verifiedReply(result, rules, () => {
           if (outstanding.length) throw Error('负责文件变更后仍缺交付前重读记录 ' + outstanding.join('、'))
           if (unresolved.length) throw Error('协作验收未通过。' + unresolved.join(' '))
+          adapters?.check(root)
+          inventory?.verify()
           commands = proofLog.verify(!!boundary)
           if (boundary?.exactObserved()) work({ kind: 'result', detail: '精确大整数输出 · 已执行独立断言' })
         }, builds?.writers)
@@ -1037,7 +1056,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           live.receive(event.row)
         }
         if (!repair && event.row.type === 'receipt' && event.row.files.some((p) =>
-          p.endsWith('.cjs') || (v.probe === 'node' && jsModule(p)))) commonJS.push(event.row.files)
+          p.endsWith('.cjs') || (v.probe && probeModule(p,v.probe)))) probeGroups.push(event.row.files)
         if (event.row.type === 'control') {
           if (event.row.action === 'remove') live.members.delete(event.row.name)
           if (event.row.action === 'add') live.members.add(event.row.name)

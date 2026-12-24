@@ -20,7 +20,10 @@ type Grants = {
   assert?: boolean
   privateDir: string
   checkRead?: () => void
+  received?: (names: readonly string[]) => void
+  inspect?: (index: number) => string
   prepareCases?: boolean
+  modules?: string[]
   draft?: {
     run: (signal: AbortSignal) => Promise<unknown>
     invalidate: () => void
@@ -98,6 +101,37 @@ export function checkToolScope(root: string, files: readonly string[]) {
     }
 }
 
+// A path manifest proves write scope, not source delivery. A large candidate
+// can exceed the bounded inline packet. In that case require every changed
+// source via a post-merge read. Invocation, completion and unchanged read-only
+// snapshot are still checked by the transport and the caller before approval.
+export function reviewInventory() {
+  const missing = new Set<string>()
+  let bound = false
+  return {
+    bind(names: readonly string[], inline?: string) {
+      if (bound) throw Error('本次验收已绑定候选')
+      bound = true
+      const attached = new Set<string>()
+      if (inline) {
+        const {changed} = JSON.parse(inline)
+        for (const row of changed)
+          if (Array.isArray(row) && row.length === 3 && row.every(x => typeof x === 'string'))
+            attached.add(row[0])
+      }
+      for (const name of names) if (!attached.has(name)) missing.add(name)
+      return [...missing]
+    },
+    receive(names: readonly string[]) {
+      if (!bound) throw Error('尚未取得合并清单')
+      for (const name of names) missing.delete(name)
+    },
+    verify() {
+      if (!bound || missing.size) throw Error('缺少合并后实际变更文件的完整读取凭据')
+    },
+  }
+}
+
 export function capabilities(g: Grants) {
   const { root, work } = g
   const tools: Capability[] = []
@@ -129,12 +163,13 @@ export function capabilities(g: Grants) {
     )
   }
   const spec = z.strictObject({
-    module: string,
-    member: string.optional(),
+    module: g.modules ? z.enum(g.modules) : string,
+    member: g.language === 'python' ? string : string.optional(),
     args: z.array(z.unknown()),
     expect: z.record(string, z.unknown()),
     keys: z.array(string).optional(),
     pure: z.boolean().optional(),
+    ...(g.language === 'python' ? { raises: z.boolean().optional() } : {}),
   })
   // Never run an early plan, share it with the developer, or accept it as
   // evidence. The verifier receives the full merge before a separate assertion
@@ -188,6 +223,17 @@ export function capabilities(g: Grants) {
       ),
     )
   }
+  if (g.inspect) {
+    if (!g.prepareCases || !g.early || !g.assert || g.owns?.length || !g.checkRead)
+      throw Error('仅预备验收者可核对本轮私有样本')
+    tools.push(capability('inspect_case',
+      'Inspect original positional args and matched fields of a successful swarm_assert case by its one-based index. This does not run a test or count as evidence.',
+      z.strictObject({index:z.number().int().min(1).max(256)}),
+      async ({index}) => {
+        g.checkRead!()
+        return g.inspect!(index)
+      }))
+  }
   const selected = new Set(g.files),
     granted = new Set(g.owns ?? [])
   if ([...granted].some((n) => !selected.has(n)) || selected.size > 12 || !selected.size)
@@ -207,7 +253,10 @@ export function capabilities(g: Grants) {
       async ({ files }) => {
         g.checkRead?.()
         work({ kind: 'read', detail: '查阅已选源码' })
-        return JSON.stringify(files.length ? retrieve(files) : [...selected])
+        if (!files.length) return JSON.stringify([...selected])
+        const payload = JSON.stringify(retrieve(files))
+        g.received?.(files)
+        return payload
       },
     ),
   )
@@ -266,16 +315,30 @@ export function capabilities(g: Grants) {
   // Never execute submitted text on the host, or expose .git, private
   // orchestration files or ignored content through a developer test.
   const python = g.language === 'python'
-  const script = string.min(1).max(32768)
+  const source = string.min(1).max(32768)
+  let lastScript: string | undefined
   tools.push(
     capability(
       'run_selftest',
       (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
         ' script on the selected source snapshot only. Offline, read-only, no installed packages, cwd /work. This does not replace independent checks.' +
+        ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.' +
         (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),
-      z.strictObject({ script: g.draft?.wait ? script.optional() : script }),
-      async ({ script }, signal) => {
+      z.strictObject({ script: source.optional(), reuse: z.boolean().optional(),
+        before: source.optional(), after: string.max(32768).optional() }),
+      async ({ script, reuse, before, after }, signal) => {
         if (testing) throw Error('同一作者不能并发执行两个自测')
+        if (reuse) {
+          if (!lastScript || script !== undefined || (before === undefined) !== (after === undefined))
+            throw Error('须先执行自测，再原样复跑或指定一组替换')
+          script = lastScript
+          if (before !== undefined) {
+            const at = script.indexOf(before)
+            if (at < 0 || at !== script.lastIndexOf(before))
+              return JSON.stringify({executed:false,reason:'自测 before 必须唯一匹配'})
+            script = source.parse(script.replace(before,() => after!))
+          }
+        } else if (before !== undefined || after !== undefined) throw Error('仅复跑时允许局部更正')
         if (script === undefined) {
           const pending = g.draft?.wait?.()
           if (!pending) throw Error('还没有需要等待的写后检查')
@@ -291,6 +354,7 @@ export function capabilities(g: Grants) {
             ? ['python3', '-B', '-S', '-']
             : ['node', '--permission', '--allow-fs-read=/work', '--no-warnings', '--input-type=module', '-']
           const result = await sandboxRun(snapshot, command, 30000, signal, script, 4096)
+          lastScript = script
           if (result.code) g.draft?.invalidate()
           work({
             kind: result.code ? 'error' : 'result',
@@ -301,6 +365,7 @@ export function capabilities(g: Grants) {
             stdout: safeMessage(result.stdout),
             stderr: safeMessage(result.stderr),
             trimmed: result.trimmed,
+            ...(result.code ? {rerun:'reuse:true'} : {}),
             publicTests: await g.draft?.wait?.(),
           })
         } finally {

@@ -8,7 +8,7 @@ import { collaborationEvidence, sharedRules } from './swarm-review.js'
 import { restoreCases } from './swarm-replay.js'
 import { restoreContext } from './swarm-context.js'
 import { restoreSandbox, sandboxPolicy, restoreProfile } from './swarm-sandbox.js'
-import { jsModule } from './swarm-native-probe.js'
+import { probeModule } from './swarm-native-probe.js'
 import { reviewTurn } from './swarm-isolation.js'
 import type { Entry } from '../web/protocol.js'
 
@@ -114,8 +114,9 @@ const profile = restoreProfile(path.join(r.state,'swarm',sourceId), source.flatM
 if (profile?.deps) args.push('--node-deps')
 if (profile?.probe) args.push('--probe',profile.probe)
 if (profile?.tools) args.push('--isolated-tools',profile.tools)
-const commonJS = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) =>
-  p.endsWith('.cjs') || (profile?.probe === 'node' && jsModule(p))) ? [e.files] : [])
+for (const entry of profile?.entries?.names ?? []) args.push('--probe-entry',entry)
+const probeGroups = source.flatMap((e) => e.type === 'receipt' && e.files.some((p) =>
+  p.endsWith('.cjs') || (profile?.probe && probeModule(p,profile.probe))) ? [e.files] : [])
 // A targeted revision still needs the original cross-module probe on retry.
 const scope = path.join(r.state, 'swarm', sourceId, 'probe-scope.json')
 if (fs.existsSync(scope)) {
@@ -123,7 +124,7 @@ if (fs.existsSync(scope)) {
   if (!Array.isArray(groups) || !groups.every(g => Array.isArray(g) && g.every(p => typeof p === 'string')))
     throw Error('返工验收范围无效')
   for (const group of groups)
-    if (!commonJS.some(g => JSON.stringify(g) === JSON.stringify(group))) commonJS.push(group)
+    if (!probeGroups.some(g => JSON.stringify(g) === JSON.stringify(group))) probeGroups.push(group)
 }
 // Follow the original run, including when a previous read-only retry succeeded.
 // Only a failed write with a verifier can have an unpublished target.
@@ -138,5 +139,5 @@ const board = [
   ...(note ? ['用户补充 ' + JSON.stringify(note)] : []),
 ].join('\n')
 const context = restoreContext(r.root, path.join(r.state, 'swarm', sourceId), source)
-await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, commonJS, replay, context, candidateTurn,
-  dependencies:profile?.deps })
+await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, probeGroups, replay, context, candidateTurn,
+  dependencies:profile?.deps, entryDigest:profile?.entries?.digest })
