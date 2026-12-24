@@ -110,6 +110,8 @@ Gemini、OpenCode、Copilot、Qwen 已预设 ACP 启动参数。实际客户端�
 
 同一轮 ACP 调用复用代理进程，每步使用独立会话。对于开发者收到的成功源码或自测长输出，保留最近两次完整传递，之后按编号折叠，可用 `read_observation` 取回原文。契约、未解决诊断、返工轮、消息和验收证据保持完整。缺少计量时不估作零。
 
+若可信桥为每步的 `session/prompt` 结果同时给出 `_meta["swarm-studio/token-usage"]`（本步总输入 `input_tokens` 已含 `cached_input_tokens`、总输出 `output_tokens`）和一致的 `_meta["swarm-studio/cache-read-weight"]`（明确的读价与新输入价之比，支持 0 到 0.1），宿主可推迟折叠，减少重写已命中的历史。没有可靠价格的订阅应省略权重。仅在实测读取超过开场输入时开始，按暂留内容与重建后缀的估算比较，额外可折叠内容少于 64 KiB。窗口紧张、缓存中断或计量缺失时回到原策略。已有契约、失败诊断、返工和验收豁免不变。用 `--metrics` 查看折叠批次和暂留峰值，不把传输字节当成节省的额度。
+
 ### 检查与验收选项
 
 在 `--isolated-tools all` 下还可启用以下检查与验收选项。

@@ -13,6 +13,7 @@ type Config = SessionConfigOption[]
 const denied = () => Error('ACP 未确认工具隔离、会话、模型或推理档位')
 const channel = 'swarm-studio/host-tools-only'
 const usage = 'swarm-studio/token-usage'
+const weight = 'swarm-studio/cache-read-weight'
 
 function field(config:Config, name:'model'|'effort'|'tools') {
   const matches=config.filter(c=>name==='tools'?['tools','built_in_tools','builtin_tools'].includes(c.id):
@@ -94,7 +95,9 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
           if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
           const reported=result._meta?.[usage]
           if (reported!==undefined && (!reported||typeof reported!=='object'||Array.isArray(reported))) throw denied()
-          return {text:buffer,window:currentWindow,usage:reported as Record<string,number>|undefined}
+          const ratio=result._meta?.[weight]
+          return {text:buffer,window:currentWindow,usage:reported as Record<string,number>|undefined,
+            readWeight:typeof ratio==='number'?ratio:undefined}
         } finally {
           active=''
           buffer=''

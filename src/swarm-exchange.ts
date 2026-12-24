@@ -31,7 +31,7 @@ export type Frame = {
   prompt:string
   history:Exchange[]
 }
-export type Answer = {text:string; usage?:Record<string,number>; window?:{used:number;size:number}}
+export type Answer = {text:string; usage?:Record<string,number>; window?:{used:number;size:number}; readWeight?:number}
 export type Ask = (frame:Frame, signal:AbortSignal) => Promise<Answer>
 
 const envelope = z.union([
@@ -114,7 +114,7 @@ export function exchange(task:Resource, stop:AbortSignal) {
           const value=await capability.invoke(result.input,stop)
           stop.throwIfAborted()
           if (typeof value!=='string') throw Error('工具回执不是文本')
-          memory.append(result,value)
+          memory.append(result,value,{usage:answer.usage,window:answer.window,readWeight:answer.readWeight})
           task.observe({type:'item.completed',item:{...item,status:'completed',
             result:{isError:false,content:[{type:'text',text:value}]}}})
         }
