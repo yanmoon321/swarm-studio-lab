@@ -228,3 +228,36 @@ export function draftChecks(root: string, commands: string[], owns: readonly str
     },
   }
 }
+
+// The editor is exclusive while the public runner observes its snapshot.
+// Supplemental checks use a second, read-only directory and may overlap it.
+// The host joins the task even when the author does not request the result.
+export function scheduledDraft(draft: Pick<NonNullable<ReturnType<typeof draftChecks>>, 'run' | 'invalidate'>) {
+  let active = false, invalid = false, failed = false
+  let pending: ReturnType<typeof draft.run> | undefined
+  return {
+    busy: () => active || failed,
+    wait: () => pending,
+    invalidate() {
+      invalid = true
+      draft.invalidate()
+    },
+    async run(signal: AbortSignal) {
+      signal.throwIfAborted()
+      if (failed) throw Error('本轮写后检查中断')
+      if (active) throw Error('写后检查尚未完成')
+      active = true
+      invalid = false
+      pending = draft.run(signal).finally(() => {
+        // A failed supplemental test may have finished before the public
+        // checks. A later public success must not revive its receipt.
+        if (invalid) draft.invalidate()
+        active = false
+      })
+      // Delay propagation to the host join or the first observer. No
+      // unhandled rejection when a subprocess fails during model decoding.
+      void pending.catch(() => { failed = true })
+      return { pending:true }
+    },
+  }
+}

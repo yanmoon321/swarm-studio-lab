@@ -21,7 +21,12 @@ type Grants = {
   privateDir: string
   checkRead?: () => void
   prepareCases?: boolean
-  draft?: {run: (signal: AbortSignal) => Promise<unknown>; invalidate: () => void}
+  draft?: {
+    run: (signal: AbortSignal) => Promise<unknown>
+    invalidate: () => void
+    busy?: () => boolean
+    wait?: () => Promise<unknown> | undefined
+  }
   language: 'node' | 'python'
 }
 const string = z.string()
@@ -216,7 +221,7 @@ export function capabilities(g: Grants) {
       'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.',
       z.strictObject({ edits: z.array(change).min(1).max(12) }),
       async ({ edits }, signal) => {
-        if (testing) throw Error('自测进行中，不能改动源码')
+        if (testing || g.draft?.busy?.()) throw Error('自测进行中，不能改动源码')
         const names = edits.map((e) => e.file)
         if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
           throw Error('越界或重复修改')
@@ -261,14 +266,21 @@ export function capabilities(g: Grants) {
   // Never execute submitted text on the host, or expose .git, private
   // orchestration files or ignored content through a developer test.
   const python = g.language === 'python'
+  const script = string.min(1).max(32768)
   tools.push(
     capability(
       'run_selftest',
       (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
-        ' script on the selected source snapshot only. Offline, read-only, no installed packages, cwd /work. This does not replace independent checks.',
-      z.strictObject({ script: string.min(1).max(32768) }),
+        ' script on the selected source snapshot only. Offline, read-only, no installed packages, cwd /work. This does not replace independent checks.' +
+        (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),
+      z.strictObject({ script: g.draft?.wait ? script.optional() : script }),
       async ({ script }, signal) => {
         if (testing) throw Error('同一作者不能并发执行两个自测')
+        if (script === undefined) {
+          const pending = g.draft?.wait?.()
+          if (!pending) throw Error('还没有需要等待的写后检查')
+          return JSON.stringify({ publicTests:await pending })
+        }
         const rows = retrieve([...selected])
         const snapshot = fs.mkdtempSync(path.join(g.privateDir, 'unit-'))
         testing = true
@@ -289,6 +301,7 @@ export function capabilities(g: Grants) {
             stdout: safeMessage(result.stdout),
             stderr: safeMessage(result.stderr),
             trimmed: result.trimmed,
+            publicTests: await g.draft?.wait?.(),
           })
         } finally {
           testing = false
