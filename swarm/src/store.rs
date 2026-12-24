@@ -3,9 +3,9 @@ use crate::publication;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, Write},
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Seek, Write},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
@@ -83,7 +83,7 @@ pub struct Entry {
     #[serde(flatten)]
     pub activity: Activity,
 }
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 pub struct Summary {
     pub id: String,
     pub project: String,
@@ -92,7 +92,7 @@ pub struct Summary {
     pub state: Phase,
     pub seq: usize,
 }
-#[derive(Clone, Debug, Serialize, TS, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
     Running,
@@ -112,49 +112,207 @@ pub fn bindings() -> String {
     )
 }
 
-struct Journal {
+// One in-process lock per run. Sealed histories stay on disk. The small
+// derived index is for listing only; recovery always reads the actual rows.
+struct Active {
     file: File,
-    runs: BTreeMap<String, Vec<Entry>>,
+    bytes: u64,
+    poisoned: bool,
+    rows: Vec<Entry>,
+}
+struct Run {
+    summary: Summary,
+    live: Option<Active>,
+}
+#[derive(Serialize, Deserialize)]
+struct Index {
+    size: u64,
+    modified: u64,
+    summary: Summary,
+}
+type Slot = Arc<Mutex<Run>>;
+struct Journal {
+    dir: PathBuf,
+    runs: Mutex<BTreeMap<String, Slot>>,
+    index: Mutex<Option<File>>,
 }
 #[derive(Clone)]
 pub struct Store {
     pub hub: Hub,
-    inner: Arc<Mutex<Journal>>,
+    inner: Arc<Journal>,
     pub tx: broadcast::Sender<Entry>,
 }
 
-impl Store {
-    pub fn open(dir: &Path) -> std::io::Result<Self> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(dir.join("events.jsonl"))?;
-        let mut reader = BufReader::new(&file);
-        let mut runs = BTreeMap::<String, Vec<Entry>>::new();
-        let mut line = Vec::new();
-        loop {
-            let offset = reader.stream_position()?;
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            if line.last() != Some(&b'\n') {
-                file.set_len(offset)?;
-                break;
-            }
-            let row: Entry = serde_json::from_slice(&line)?;
-            let run = runs.entry(row.run.clone()).or_default();
-            if row.seq != run.len() + 1 {
-                return Err(std::io::Error::other("事件序号异常"));
-            }
-            run.push(row);
+fn invalid() -> io::Error {
+    io::Error::other("事件文件、会话或序号异常")
+}
+fn filename(id: &str) -> io::Result<String> {
+    if id.is_empty()
+        || id.len() > 80
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        return Err(invalid());
+    }
+    Ok(format!("run-{id}.jsonl"))
+}
+fn metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let m = path.symlink_metadata()?;
+    if !m.is_file() {
+        return Err(invalid());
+    }
+    Ok(m)
+}
+fn stamp(m: &fs::Metadata) -> Option<u64> {
+    let n = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(n.as_nanos()).ok()
+}
+fn each(file: &File, mut visit: impl FnMut(Entry) -> io::Result<()>) -> io::Result<u64> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut offset = 0;
+    loop {
+        line.clear();
+        reader.read_until(b'\n', &mut line)?;
+        if line.last() != Some(&b'\n') {
+            return Ok(offset);
         }
-        file.seek(std::io::SeekFrom::End(0))?;
+        visit(serde_json::from_slice(&line).map_err(|_| invalid())?)?;
+        offset += line.len() as u64;
+    }
+}
+fn validate(rows: &[Entry], e: &Entry) -> io::Result<()> {
+    let first = match &e.activity {
+        Activity::Start { id, .. } if id == &e.run => true,
+        Activity::Start { .. } => return Err(invalid()),
+        _ => false,
+    };
+    if first != rows.is_empty()
+        || rows.len() + 1 != e.seq
+        || rows
+            .last()
+            .is_some_and(|p| p.run != e.run || terminal(&p.activity))
+        || publication::pending(rows).is_some() && !terminal(&e.activity)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+fn terminal(a: &Activity) -> bool {
+    matches!(a, Activity::Done { .. } | Activity::Failed { .. })
+}
+fn barrier(a: &Activity) -> bool {
+    // The intent is the last durable event before the write grant. Never
+    // acknowledge it, or announce a transition on SSE, until sync succeeds.
+    match a {
+        Activity::Seen { .. } => false,
+        Activity::Post { from, .. } => from == "user",
+        Activity::Work {
+            name,
+            kind: WorkKind::Review,
+            detail,
+            file: None,
+        } => {
+            name == "verifier"
+                && (detail.starts_with(publication::INTENT)
+                    || matches!(
+                        detail.as_str(),
+                        crate::REVIEW_PREPARING | crate::REVIEW_READY | crate::REVIEW_RECEIVED
+                    ))
+        }
+        Activity::Work { .. } => false,
+        _ => true,
+    }
+}
+fn row_bytes(row: &Entry) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(row).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+#[cfg(test)]
+thread_local! {
+    static SYNCS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static FAIL_SYNC:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static REPLAYS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
+fn durable(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        SYNCS.set(SYNCS.get() + 1);
+        if FAIL_SYNC.replace(false) {
+            return Err(io::Error::other("injected sync failure"));
+        }
+    }
+    file.sync_data()
+}
+fn replay(file: &File, id: &str) -> io::Result<(Vec<Entry>, u64)> {
+    #[cfg(test)]
+    REPLAYS.set(REPLAYS.get() + 1);
+    let mut rows = Vec::new();
+    let bytes = each(file, |e| {
+        if e.run != id {
+            return Err(invalid());
+        }
+        validate(&rows, &e)?;
+        rows.push(e);
+        Ok(())
+    })?;
+    Ok((rows, bytes))
+}
+
+mod files;
+use files::{cached, layout, sync_dir};
+fn summary(rows: &[Entry]) -> io::Result<Summary> {
+    let first = rows.first().ok_or_else(invalid)?;
+    let Activity::Start { project, .. } = &first.activity else {
+        return Err(invalid());
+    };
+    let state = match &rows.last().unwrap().activity {
+        Activity::Done { status, .. } if status.as_deref() == Some("review") => Phase::Review,
+        Activity::Done { .. } => Phase::Done,
+        Activity::Failed { .. } if publication::pending(rows).is_some() => Phase::Review,
+        Activity::Failed { .. } => Phase::Failed,
+        _ => Phase::Running,
+    };
+    let goal = rows
+        .iter()
+        .find_map(|e| match &e.activity {
+            Activity::Post { from, message, .. } if from == "user" => Some(message.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Ok(Summary {
+        id: first.run.clone(),
+        project: project.clone(),
+        time: first.time.clone(),
+        goal,
+        state,
+        seq: rows.len(),
+    })
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let data = layout(dir)?;
+        let (cache, index) = match cached(&data) {
+            Ok((c, f)) => (c, Some(f)),
+            Err(_) => (BTreeMap::new(), None),
+        };
+        let journal = Journal {
+            dir: data,
+            runs: Mutex::new(BTreeMap::new()),
+            index: Mutex::new(index),
+        };
+        journal.load(cache)?;
         let store = Store {
             hub: Hub::new(dir),
-            inner: Arc::new(Mutex::new(Journal { file, runs })),
+            inner: Arc::new(journal),
             tx: broadcast::channel(512).0,
         };
         for run in store.list() {
@@ -166,145 +324,143 @@ impl Store {
                             message: "daemon 重启，执行连接已断开".into(),
                         },
                     )
-                    .map_err(std::io::Error::other)?;
+                    .map_err(io::Error::other)?;
             }
         }
         Ok(store)
     }
     pub fn list(&self) -> Vec<Summary> {
-        let lock = self.inner.lock().unwrap();
-        let mut out: Vec<_> = lock
-            .runs
-            .iter()
-            .filter_map(|(id, events)| {
-                let Activity::Start { project, .. } = &events.first()?.activity else {
-                    return None;
-                };
-                let state = match &events.last()?.activity {
-                    Activity::Done { status, .. } if status.as_deref() == Some("review") => {
-                        Phase::Review
-                    }
-                    Activity::Done { .. } => Phase::Done,
-                    Activity::Failed { .. } if publication::pending(events).is_some() => {
-                        Phase::Review
-                    }
-                    Activity::Failed { .. } => Phase::Failed,
-                    _ => Phase::Running,
-                };
-                let goal = events
-                    .iter()
-                    .find_map(|e| match &e.activity {
-                        Activity::Post { from, message, .. } if from == "user" => {
-                            Some(message.clone())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                Some(Summary {
-                    id: id.clone(),
-                    project: project.clone(),
-                    time: events[0].time.clone(),
-                    goal,
-                    state,
-                    seq: events.len(),
-                })
-            })
+        let slots: Vec<_> = self.inner.runs.lock().unwrap().values().cloned().collect();
+        let mut out: Vec<_> = slots
+            .into_iter()
+            .map(|run| run.lock().unwrap().summary.clone())
             .collect();
         out.sort_by(|a, b| b.time.cmp(&a.time));
         out
     }
-    pub fn get(&self, id: &str) -> Option<Vec<Entry>> {
-        self.inner.lock().unwrap().runs.get(id).cloned()
-    }
-    pub fn push(&self, id: &str, mut activity: Activity) -> Result<Entry, String> {
-        let mut lock = self.inner.lock().unwrap();
-        let prev = lock.runs.get(id);
-        if prev.is_none() != matches!(activity, Activity::Start { .. })
-            || matches!(
-                prev.and_then(|v| v.last()).map(|e| &e.activity),
-                Some(Activity::Done { .. } | Activity::Failed { .. })
-            )
-        {
-            return Err("会话已关闭或编号冲突".into());
+    pub fn history(&self, id: &str) -> io::Result<Option<Vec<Entry>>> {
+        let Some(run) = self.inner.slot(id) else {
+            return Ok(None);
+        };
+        let locked = run.lock().unwrap();
+        if let Some(active) = &locked.live {
+            return Ok(Some(active.rows.clone()));
         }
-        // Both a live disconnect and restart recovery come through here.
-        // Retain a terminal error for existing clients, and show the run as
-        // pending review without claiming the executor rolled back.
-        if let Some(digest) = prev.and_then(|rows| publication::pending(rows)) {
-            match &mut activity {
+        drop(locked);
+        let path = self.inner.dir.join(filename(id)?);
+        metadata(&path)?;
+        let file = File::open(path)?;
+        let (rows, n) = replay(&file, id)?;
+        if n != file.metadata()?.len() || !rows.last().is_some_and(|e| terminal(&e.activity)) {
+            return Err(invalid());
+        }
+        Ok(Some(rows))
+    }
+    pub fn get(&self, id: &str) -> Option<Vec<Entry>> {
+        self.history(id).ok().flatten()
+    }
+    pub fn closed(&self, id: &str) -> bool {
+        self.inner
+            .slot(id)
+            .is_some_and(|s| s.lock().unwrap().live.is_none())
+    }
+    pub fn contains(&self, id: &str) -> bool {
+        self.inner.slot(id).is_some()
+    }
+    pub fn push(&self, id: &str, activity: Activity) -> Result<Entry, String> {
+        let row = Entry {
+            run: id.into(),
+            seq: 1,
+            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            activity,
+        };
+        self.append(row).map_err(|e| e.to_string())
+    }
+    fn append(&self, mut row: Entry) -> io::Result<Entry> {
+        let id = &row.run;
+        let path = self.inner.dir.join(filename(id)?);
+        let conflict = || io::Error::other("会话已关闭或编号冲突");
+        if matches!(&row.activity, Activity::Start { .. }) {
+            validate(&[], &row)?;
+            let data = row_bytes(&row)?;
+            let summary = summary(std::slice::from_ref(&row))?;
+            if self.contains(id) {
+                return Err(conflict());
+            }
+            // create_new serializes competing starts without blocking any
+            // other run on an unrelated fsync or holding the map lock.
+            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+            if let Err(err) = file
+                .write_all(&data)
+                .and_then(|_| durable(&file))
+                .and_then(|_| sync_dir(&self.inner.dir))
+            {
+                let _ = file.set_len(0);
+                return Err(err);
+            }
+            let live = Some(Active {
+                file,
+                poisoned: false,
+                bytes: data.len() as u64,
+                rows: vec![row.clone()],
+            });
+            let mut runs = self.inner.runs.lock().unwrap();
+            runs.insert(id.clone(), Arc::new(Mutex::new(Run { summary, live })));
+            let _ = self.tx.send(row.clone());
+            return Ok(row);
+        }
+        let run = self.inner.slot(id).ok_or_else(conflict)?;
+        let mut locked = run.lock().unwrap();
+        let active = locked.live.as_mut().ok_or_else(conflict)?;
+        if active.poisoned {
+            return Err(invalid());
+        }
+        if let Some(digest) = publication::pending(&active.rows) {
+            match &mut row.activity {
                 Activity::Done { .. } => {}
                 Activity::Failed { message } => {
                     *message = format!(
                         "发布状态待核实，请核对工作区、任务和交付记录，勿重复写入。发布摘要 {digest}。{message}"
                     );
                 }
-                _ => return Err("已记录发布意图，等待封账".into()),
+                _ => return Err(io::Error::other("已记录发布意图，等待封账")),
             }
         }
-        let row = Entry {
-            run: id.into(),
-            seq: prev.map_or(1, |v| v.len() + 1),
-            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            activity,
-        };
-        let mut bytes = serde_json::to_vec(&row).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        let offset = lock.file.metadata().map_err(|e| e.to_string())?.len();
-        if let Err(e) = lock
-            .file
-            .write_all(&bytes)
-            .and_then(|_| lock.file.sync_data())
-        {
-            let _ = lock.file.set_len(offset);
-            let _ = lock.file.seek(std::io::SeekFrom::End(0));
-            return Err(e.to_string());
+        row.seq = active.rows.len() + 1;
+        let bytes = row_bytes(&row)?;
+        if let Err(e) = active.file.write_all(&bytes).and_then(|_| {
+            if barrier(&row.activity) {
+                durable(&active.file)
+            } else {
+                Ok(())
+            }
+        }) {
+            // A failed rollback must not allow a later row or publication grant.
+            active.poisoned = active
+                .file
+                .set_len(active.bytes)
+                .and_then(|_| active.file.seek(io::SeekFrom::Start(active.bytes)))
+                .and_then(|_| active.file.sync_data())
+                .is_err();
+            return Err(e);
         }
-        lock.runs.entry(id.into()).or_default().push(row.clone());
+        active.bytes += bytes.len() as u64;
+        active.rows.push(row.clone());
+        if terminal(&row.activity) {
+            locked.summary = summary(&active.rows)?;
+            locked.live = None;
+            self.inner.cache(&locked.summary, &path);
+        } else {
+            locked.summary.seq = row.seq;
+            if let Activity::Post { from, message, .. } = &row.activity {
+                if from == "user" && locked.summary.goal.is_empty() {
+                    locked.summary.goal = message.clone()
+                }
+            }
+        }
         let _ = self.tx.send(row.clone());
         Ok(row)
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn journal_recovers_tail_and_seals_interrupted_runs() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&dir).unwrap();
-        let s = Store::open(&dir).unwrap();
-        s.push(
-            "x",
-            Activity::Start {
-                id: "x".into(),
-                project: "test".into(),
-                workspace: "w".into(),
-                model: None,
-                effort: None,
-            },
-        )
-        .unwrap();
-        drop(s);
-        OpenOptions::new()
-            .append(true)
-            .open(dir.join("events.jsonl"))
-            .unwrap()
-            .write_all(b"{bad")
-            .unwrap();
-        let s = Store::open(&dir).unwrap();
-        assert_eq!(s.list()[0].state, Phase::Failed);
-        assert!(s
-            .push(
-                "x",
-                Activity::Done {
-                    turns: 1,
-                    status: None
-                }
-            )
-            .is_err());
-        drop(s);
-        assert_eq!(Store::open(&dir).unwrap().get("x").unwrap().len(), 2);
-        std::fs::remove_file(dir.join("events.jsonl")).unwrap();
-        std::fs::remove_dir(dir).unwrap();
-    }
-}
+mod tests;

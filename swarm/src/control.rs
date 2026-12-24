@@ -199,21 +199,30 @@ pub(super) fn can_recover(rows: &[Entry], action: Action) -> bool {
     }
 }
 
-fn terminal(store: &Store, id: &str) -> (bool, bool) {
-    let Some(rows) = store.get(id) else {
-        return (false, false);
-    };
-    let available = store.hub.root(id).is_some() && std::env::var_os("SWARM_NODE").is_some();
-    (
-        available && can_recover(&rows, Action::Restore),
-        available && can_recover(&rows, Action::Retry),
-    )
+async fn terminal(db: &Store, key: &str) -> (bool, bool) {
+    let (store, id) = (db.clone(), key.to_string());
+    tokio::task::spawn_blocking(move || {
+        let id = id.as_str();
+        if !store.closed(id) {
+            return (false, false);
+        }
+        let Some(rows) = store.get(id) else {
+            return (false, false);
+        };
+        let available = store.hub.root(id).is_some() && std::env::var_os("SWARM_NODE").is_some();
+        (
+            available && can_recover(&rows, Action::Restore),
+            available && can_recover(&rows, Action::Retry),
+        )
+    })
+    .await
+    .unwrap_or((false, false))
 }
 pub async fn session(State(db): State<Store>) -> Json<Value> {
     Json(json!({"token":db.hub.token}))
 }
 pub async fn capabilities(State(db): State<Store>, Path(id): Path<String>) -> Json<Value> {
-    let (restore, retry) = terminal(&db, &id);
+    let (restore, retry) = terminal(&db, &id).await;
     let live = db.hub.live.lock().unwrap().contains_key(&id);
     Json(json!({"live":live,"restore":restore,"retry":retry}))
 }
@@ -266,7 +275,7 @@ pub async fn command(
 // Only the packaged read-only recovery entry can be started. Neither a working
 // directory, a program nor command line flags can be supplied by the page.
 async fn recover(db: Store, id: String, cmd: Command) -> WebResult {
-    let (restore, retry) = terminal(&db, &id);
+    let (restore, retry) = terminal(&db, &id).await;
     if !(if cmd.action == Action::Restore {
         restore
     } else {
@@ -281,7 +290,12 @@ async fn recover(db: Store, id: String, cmd: Command) -> WebResult {
         .map_err(|_| deny("找不到执行器"))?
         .with_file_name("recover.js");
     let run = cmd.id.clone();
-    if let Some(rows) = db.get(&run) {
+    let (check, key) = (db.clone(), run.clone());
+    let previous = tokio::task::spawn_blocking(move || check.history(&key))
+        .await
+        .map_err(|_| deny("会话查询失败"))?
+        .map_err(|_| deny("会话历史不可用"))?;
+    if let Some(rows) = previous {
         if rows.iter().any(|e|matches!(&e.activity,Activity::Control{value,action,..} if value==&id && *action==cmd.action)){
        return Ok(Json(json!({"ok":true,"run":run})));
    }

@@ -102,7 +102,7 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
     } = read(&mut input)?;
     if token != given
         || !control::valid_id(&id)
-        || store.get(&id).is_some()
+        || store.contains(&id)
         || recovery.as_ref().is_some_and(|r| {
             publish_guard
                 || !control::valid_id(&r.previous)
@@ -177,8 +177,10 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
     }
     Ok(())
 }
-async fn runs(State(store): State<Store>) -> Json<Vec<Summary>> {
-    Json(store.list())
+async fn runs(State(store): State<Store>) -> std::result::Result<Json<Vec<Summary>>, StatusCode> {
+    tokio::task::spawn_blocking(move || Json(store.list()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn run(
     State(store): State<Store>,
@@ -189,7 +191,12 @@ async fn run(
             .map(Json)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     }
-    store.get(&id).map(Json).ok_or(StatusCode::NOT_FOUND)
+    tokio::task::spawn_blocking(move || store.history(&id))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 async fn events(State(store): State<Store>) -> impl IntoResponse {
     let mut rx = store.tx.subscribe();

@@ -7,8 +7,16 @@ use std::io::BufRead;
 struct JournalDir(std::path::PathBuf);
 impl Drop for JournalDir {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.0.join("events.jsonl"));
-        let _ = fs::remove_dir(&self.0);
+        if self.0.parent() == Some(std::env::temp_dir().as_path())
+            && self
+                .0
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(control::valid_id)
+            && self.0.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -524,7 +532,12 @@ fn unconfirmed_publication_blocks_retry_and_restore_even_after_restart() {
         assert!(!control::can_recover(&rows, Action::Restore));
 
         // Replay a crash after the intent, before a complete terminal row.
-        let mut log = fs::File::create(dir.0.join("events.jsonl")).unwrap();
+        let mut log = fs::File::create(
+            dir.0
+                .join("runs")
+                .join(format!("run-{}.jsonl", rows[0].run)),
+        )
+        .unwrap();
         for row in &rows[..rows.len() - 1] {
             writeln!(log, "{}", json!(row)).unwrap();
         }
