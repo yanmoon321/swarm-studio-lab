@@ -199,7 +199,7 @@ export function prewarmSandbox(signal: AbortSignal, leaseMs: number, name = 'nod
     closed = false,
     closing = false
   let fallback: ReturnType<typeof warmLinux>
-  const checked = probeWindows(runtime, name !== 'node').then((ok) => {
+  const checked = probeWindows(runtime, name !== 'node', true).then((ok) => {
     if (closing) return
     if (ok) ready = Math.max(1, Math.ceil(performance.now() - start))
     else if (choices.includes('bwrap')) fallback = warmLinux(signal, leaseMs)
@@ -343,14 +343,26 @@ function probeBox(box: Box, python: boolean) {
   return running
 }
 
-function probeWindows(runtime: string, python: boolean) {
+// A speculative setup can time out while the host is busy preparing Git
+// worktrees. Only a timeout before launching the fixed probe is inconclusive.
+// Never discard a completed denial or retry a project command.
+const expiredWarmups = new WeakSet<Promise<boolean>>()
+function probeWindows(runtime: string, python: boolean, warm = false) {
   const saved = probes.get(runtime)
   if (saved) return saved
-  const running = boundaryProbe(python, async (root, command, stop) => {
+  const expired = Symbol()
+  const running: Promise<boolean> = boundaryProbe(python, async (root, command, stop) => {
     const start = performance.now()
-    const launch = await windowsBox(runtime, root, undefined, command, Date.now() + 18000, stop)
+    const deadline = Date.now() + 18000
+    const launch = await windowsBox(runtime, root, undefined, command, deadline, stop).catch(error => {
+      if (warm && Date.now() >= deadline) throw expired
+      throw error
+    })
     return collect(launch, '', stop, 128, start)
-  }).catch(() => false)
+  }).catch(error => {
+    if (error === expired) expiredWarmups.add(running)
+    return false
+  })
   probes.set(runtime, running)
   return running
 }
@@ -378,7 +390,17 @@ async function resolveLaunch(
     if (backend === 'appcontainer') {
       if (choices.length > 1 && posixPnpm(packages)) continue
       const runtime = runtimeOf(command[0])
-      if (!runtime || !(await probeWindows(runtime, command[0] !== 'node'))) continue
+      if (!runtime) continue
+      const python = command[0] !== 'node'
+      const probe = probeWindows(runtime, python)
+      if (!(await probe)) {
+        if (!expiredWarmups.has(probe)) continue
+        signal.throwIfAborted()
+        if (Date.now() >= deadline) throw Error('沙箱检查超时')
+        // Concurrent authors must join the same fresh admission.
+        if (probes.get(runtime) === probe) probes.delete(runtime)
+        if (!(await probeWindows(runtime, python))) continue
+      }
       // No fallback after presenting an untrusted project to any backend.
       signal.throwIfAborted()
       return { backend, ...(await windowsBox(runtime, root, packages, command, deadline, signal)) }
