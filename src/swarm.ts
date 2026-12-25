@@ -864,7 +864,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         (targets.length ? '按规则独立精算，如 BigInt(x)*BigInt(y)，按接口编码，安全 Number 勿写成字符串。' : '')
     if (context) {
       const limit = restricted || builtin(route.provider)?.prompt === undefined ? Infinity : argumentPromptLimit - prompt.length - 1
-      prompt = context.prefix(root, resumed, limit) + '\n' + prompt
+      const compact = !!(v['compact-startup'] && transport && ordinary && !call.extra)
+      prompt = context.prefix(root, resumed, limit, compact) + '\n' + prompt
     }
     const files = planFiles?.files ?? [...new Set([...probeGroups.flat(),...(adapters?.files ?? [])])]
     if (restricted) {
