@@ -120,9 +120,10 @@ export function checkToolScope(root: string, files: readonly string[]) {
 // can exceed the bounded inline packet. In that case require every changed
 // source via a post-merge read. Invocation, completion and unchanged read-only
 // snapshot are still checked by the transport and the caller before approval.
-export function reviewInventory() {
+export function reviewInventory(requireDelivery=false) {
   const missing = new Set<string>()
   let bound = false
+  let delivered = !requireDelivery
   return {
     bind(names: readonly string[], inline?: string) {
       if (bound) throw Error('本次验收已绑定候选')
@@ -145,8 +146,12 @@ export function reviewInventory() {
       if (!bound) throw Error('尚未取得合并清单')
       return [...missing]
     },
+    confirmDelivery() {
+      if (!bound || missing.size) throw Error('验收交付清单不完整')
+      delivered=true
+    },
     verify() {
-      if (!bound || missing.size) throw Error('缺少合并后实际变更文件的完整读取凭据')
+      if (!bound || missing.size || !delivered) throw Error('缺少合并后实际变更文件的完整读取凭据')
     },
   }
 }

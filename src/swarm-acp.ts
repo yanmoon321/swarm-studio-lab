@@ -9,6 +9,7 @@ import { openAcp } from './models.js'
 import { stopTree } from './runtime.js'
 import { exchange, type Resource } from './swarm-exchange.js'
 import { frameDelta, frameSender, frameText } from './swarm-delta.js'
+import { checkReviewInput, ReviewFailure, reviewInput } from './swarm-review-window.js'
 
 type Config = SessionConfigOption[]
 const denied = () => Error('ACP 未确认工具隔离、会话、模型或推理档位')
@@ -44,6 +45,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
   const sessions=new Set<string>()
   let active='', buffer='',valid=true
   let currentWindow:{used:number;size:number}|undefined
+  const bounded=task.reviewFrameBytes!==undefined
   let phase='spawn', step=0
   type Peer = Awaited<ReturnType<typeof openAcp>>
   function launch() {
@@ -78,6 +80,8 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
                 if(Buffer.byteLength(buffer)>1024*1024)refuse()
                 break
               case 'usage_update':
+                if (bounded && (!active || sessionId!==active || !Number.isSafeInteger(update.used) ||
+                    !Number.isSafeInteger(update.size) || update.used<0 || update.used>=update.size)) return refuse()
                 if(active && sessionId===active)currentWindow={used:update.used,size:update.size}
                 break
               case 'agent_thought_chunk': case 'available_commands_update':
@@ -139,6 +143,10 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
       }
       acknowledged=false
       const {connection:{agent:ctx},init,methods}=peer
+      if (bounded && init.agentCapabilities?._meta?.[reviewInput]!==true) {
+        phase='review-input-unsupported'
+        throw denied()
+      }
       const attested=init.agentCapabilities?._meta?.[channel]===true
       phase='session'
       const entry=await ctx.request(methods.agent.session.new,{cwd,mcpServers:[],_meta:{[channel]:true}})
@@ -170,13 +178,22 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         buffer=''
         phase='prompt'
         const caps=init.agentCapabilities
-        const encoded=caps?.sessionCapabilities?.close && caps._meta?.[frameDelta]===true
+        // A section has a different schema and tool set. Never base a
+        // history-only delta on a frame from the other stream.
+        const section=bounded && frame.tools.length===0
+        if (section) sender=undefined
+        const encoded=!section && caps?.sessionCapabilities?.close && caps._meta?.[frameDelta]===true
           ? (sender ??= frameSender())(frame,entry._meta?.[frameDelta]) : undefined
         const params:PromptRequest={
           sessionId,...(encoded?.body ?? {prompt:[{type:'text' as const,text:fullText(frame)}]}),
         }
+        if (bounded) params._meta={...params._meta,[reviewInput]:true}
         const result=await ctx.request(methods.agent.session.prompt,params)
         if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
+        if (bounded) {
+          phase='review-input'
+          checkReviewInput(frame,result._meta)
+        }
         if (encoded?.target) {
           if (result._meta?.[frameDelta]!==encoded.target) throw denied()
           deltaFrames++
@@ -203,8 +220,9 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
       }
     })
     return { ...output, metrics:{...output.metrics, deltaFrames, deltaTextBytesSaved} }
-  } catch {
+  } catch (error) {
     stop.throwIfAborted()
+    if (bounded && error instanceof ReviewFailure) phase=error.phase
     // Labels are local constants. Never expose SDK messages, stderr or args.
     const role=/^(?:author[1-6]?|verifier|coordinator)$/.test(task.role)?task.role:'member'
     throw Error('ACP 受限执行失败 · '+role+' · '+phase+' · step '+step+' · '+(processPeer?.status ?? 'spawn'))

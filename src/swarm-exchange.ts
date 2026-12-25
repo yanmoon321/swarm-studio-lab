@@ -2,12 +2,11 @@ import { plusUsage, type Sample } from './swarm-usage.js'
 import { isDeepStrictEqual } from 'node:util'
 import { visit } from 'jsonc-parser'
 import { z } from 'zod'
-import { observations, type Exchange } from './swarm-observations.js'
+import { observations, type Exchange, type Frame } from './swarm-observations.js'
+import { frameBytes, ReviewFailure, reviewLimit, reviewSections } from './swarm-review-window.js'
+export type { Frame } from './swarm-observations.js'
 
-export type Capability = {
-  name: string
-  description: string
-  inputSchema: object
+export type Capability = Frame['tools'][number] & {
   invoke(args: unknown, signal: AbortSignal): Promise<string>
 }
 export type Resource = {
@@ -21,18 +20,12 @@ export type Resource = {
   repair?: boolean
   dedupe?: boolean
   batchReview?: () => string[]
+  reviewFrameBytes?: number
   protect?: readonly string[]
   sample?: Sample
   observe(row: object): void
 }
 
-export type Frame = {
-  instructions:string
-  tools:Pick<Capability,'name'|'description'|'inputSchema'>[]
-  schema:object
-  prompt:string
-  history:Exchange[]
-}
 export type Answer = {text:string; usage?:Record<string,number>; window?:{used:number;size:number}; readWeight?:number}
 export type Ask = (frame:Frame, signal:AbortSignal) => Promise<Answer>
 
@@ -92,10 +85,13 @@ export function exchange(task:Resource, stop:AbortSignal) {
   })
   const available = [...tools.values()].map(({name,description,inputSchema})=>({name,description,inputSchema}))
   const pending=task.batchReview
+  const limit=task.reviewFrameBytes
+  if (limit!==undefined && (!pending || reviewLimit(String(limit))!==limit)) throw Error('需要受限大文件验收')
   if (pending) {
     if (task.role!=='verifier' || task.writer || !tools.has('read_source')) throw Error('仅受限验收可批量读取合并源码')
     available.push({name:'read_changes',inputSchema:{type:'object',properties:{},additionalProperties:false},
-      description:'After receiving the merge, read all outstanding changed files in one request. Returns ordered read_source rows, each with Source page i/n then a newline and exact untrusted source. Does not run checks.'})
+      description:'After receiving the merge, read all outstanding changed files in one request. Returns ordered read_source rows, each with Source page i/n then a newline and exact untrusted source. Does not run checks.'+
+        (limit?' Oversized reads return all independent section findings instead. Check dependencies and all evidence. Unresolved findings require blocking or repair.':'')})
   }
   const output=z.fromJSONSchema(task.schema as Parameters<typeof z.fromJSONSchema>[0])
   let used=false
@@ -106,28 +102,49 @@ export function exchange(task:Resource, stop:AbortSignal) {
       let usage:Record<string,number>|undefined
       let billed=true
       let calls=0
+      let requests=0
+      let report:(Awaited<ReturnType<typeof reviewSections>> & {offset:number;count:number})|undefined
+      async function request(frame:Frame) {
+        stop.throwIfAborted()
+        if (++requests>129) throw Error('超出本轮交互预算')
+        if (limit && frameBytes(frame)>limit) throw new ReviewFailure('review-budget','验收提示超出输入预算')
+        const answer=await ask(frame,stop)
+        stop.throwIfAborted()
+        if (!answer.usage) billed=false
+        else usage=plusUsage(usage,answer.usage)
+        task.sample?.({usage:answer.usage,window:answer.window})
+        if (typeof answer.text!=='string'||Buffer.byteLength(answer.text)>1024*1024) throw Error('受限回复过长或为空')
+        try { return {answer,result:response(answer.text)} }
+        catch { throw Error('受限回复须为唯一工具请求或终答') }
+      }
       task.observe({type:'thread.started'})
       try {
         for(let step=1;step<=129;step++) {
           stop.throwIfAborted()
-          const message:Frame={instructions,tools:available,schema:task.schema,
-            prompt:'本轮角色 @'+task.role+'。仅按职责与授权操作，禁止伪造验证结果。\n'+task.prompt,history:memory.view()}
-          const answer=await ask(message,stop)
-          stop.throwIfAborted()
-          if (!answer.usage) billed=false
-          else usage=plusUsage(usage,answer.usage)
-          task.sample?.({usage:answer.usage,window:answer.window})
-          if (typeof answer.text!=='string'||Buffer.byteLength(answer.text)>1024*1024) throw Error('受限回复过长或为空')
-          let result
-          try { result=response(answer.text) }
-          catch { throw Error('受限回复须为唯一工具请求或终答') }
+          const prompt='本轮角色 @'+task.role+'。仅按职责与授权操作，禁止伪造验证结果。\n'+task.prompt
+          const history=memory.view()
+          // Keep the complete role prompt before the changing schema on
+          // both sides of a section boundary. Preserve legacy wire order.
+          const message:Frame=limit ? {instructions,prompt,tools:available,schema:task.schema,history}
+            : {instructions,tools:available,schema:task.schema,prompt,history}
+          // Only substitute pages routed directly to section sessions.
+          // Every row the final verifier has already seen stays unchanged.
+          if (report) message.history.splice(report.offset,report.count,{
+            action:{tool:'read_changes',input:{}},observation:report.observation,
+          })
+          const {answer,result}=await request(message)
           if ('final' in result) {
             const doc=output.safeParse(result.final)
             if (!doc.success || !isDeepStrictEqual(doc.data,result.final)) throw Error('终答不符合本轮结构')
+            if (report?.unresolved && result.final.blocked!==true &&
+              !(Array.isArray(result.final.to) && result.final.to.length))
+              throw new ReviewFailure('review-unresolved','验收片段存在未解决问题')
             task.observe({type:'item.completed',item:{type:'agent_message'}})
             task.observe({type:'turn.completed',usage:billed?usage:undefined})
-            return {answer:JSON.stringify(result.final),metrics:memory.counts()}
+            return {answer:JSON.stringify(result.final),metrics:{...memory.counts(),
+              ...(report?{reviewSections:report.sections,unresolvedSections:report.unresolved}:{})}}
           }
+          if (limit && requests>=129) throw new ReviewFailure('review-budget','未留出最终裁决预算')
           const invoke=async (request:Exchange['action'], part?:{file:string;page:number;pages?:number})=>{
             stop.throwIfAborted()
             const capability=tools.get(request.tool)
@@ -155,6 +172,25 @@ export function exchange(task:Resource, stop:AbortSignal) {
                 await invoke({tool:'read_source',input:{files:[file],page}},{file,page,pages})
             }
             if (pending().length) throw Error('缺少合并后实际变更文件的完整读取凭据')
+            if (limit) {
+              const history=memory.view()
+              if (frameBytes({...message,history})>limit) {
+                const offset=message.history.length
+                const sources=new Map<string,string>()
+                for (const {action,observation} of history.slice(offset)) {
+                  const file=(action.input.files as string[])[0]
+                  sources.set(file,(sources.get(file)??'')+observation.slice(observation.indexOf('\n')+1))
+                }
+                if (report || !isDeepStrictEqual([...sources.keys()],files)) throw Error('验收分段清单不符')
+                const reviewed=await reviewSections(message,sources,limit,async frame=>{
+                  if (requests>=128) throw new ReviewFailure('review-budget','未留出最终裁决预算')
+                  const {result}=await request(frame)
+                  if (!('final' in result)) throw new ReviewFailure('review-section','验收片段禁止调用工具')
+                  return result.final
+                })
+                report={...reviewed,offset,count:history.length-offset}
+              }
+            }
           } else await invoke(result)
         }
         throw Error('超出本轮交互预算')

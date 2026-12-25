@@ -7,6 +7,13 @@ import { z } from 'zod'
 const action = z.strictObject({ tool: z.string().min(1).max(64), input: z.record(z.string(), z.unknown()) })
 export type Action = z.infer<typeof action>
 export type Exchange = { action: Action; observation: string }
+export type Frame = {
+  instructions:string
+  tools:{name:string;description:string;inputSchema:object}[]
+  schema:object
+  prompt:string
+  history:Exchange[]
+}
 
 function eligible(call: Action, result: string, protectedPaths: ReadonlySet<string>) {
   try {

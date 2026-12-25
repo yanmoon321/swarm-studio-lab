@@ -8,6 +8,7 @@ import { nodeDependencies } from './swarm-deps.js'
 import { isolatedServer } from './swarm-isolated.js'
 import { acpCommand } from './models.js'
 import { runAcp } from './swarm-acp.js'
+import { reviewLimit } from './swarm-review-window.js'
 import type { Resource } from './swarm-exchange.js'
 import { bindEntries } from './swarm-entries.js'
 import { interfaces, selfTestRecord, upstream } from './swarm-interfaces.js'
@@ -166,7 +167,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--preset fast] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--compact-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--preset fast] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--review-frame-bytes N] [--compact-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -190,6 +191,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       'isolated-tools': { type: 'string' },
       'probe-entry': { type: 'string', multiple: true },
       'prepared-review': { type: 'boolean' },
+      'review-frame-bytes': { type: 'string' },
       'typed-contracts': { type: 'boolean' },
       'draft-checks': { type: 'boolean' },
       'node-deps': { type: 'boolean' },
@@ -355,6 +357,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     checkToolScope(r.root, planFiles.files)
   }
   const windowed=!!(planFiles?.windowed || recovery?.windows)
+  const reviewFrameBytes=v['review-frame-bytes']===undefined ? undefined : reviewLimit(v['review-frame-bytes'])
+  if (reviewFrameBytes && (!windowed || !isolated || !delegate || !v.write || recovery))
+    throw Error('--review-frame-bytes 仅用于受限 ACP 大文件委派')
   const adapters = bindEntries(r.root,v['probe-entry'],v.probe,recovery ? probeGroups.flat() : team.scope,
     planFiles?.files,recovery?.entryDigest,windowed)
   const profile = !recovery && sandboxProfile(dir, dependencies, v.probe, isolated, adapters?.policy,v['typed-contracts'],windowed)
@@ -380,6 +385,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     return command
   }
   function verifyRoute(route:Route,name:string,writer:boolean) {
+    if (reviewFrameBytes && name==='verifier' && route.provider==='codex')
+      throw Error('--review-frame-bytes 需要可确认完整输入的 ACP 验收者')
     if (controlled(name)) acpRoute(route)
     else routes.launch(route,!writer,'<report>')
   }
@@ -489,8 +496,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     let prompt = job ? builds!.prompt(job) + '\n' + call.prompt : call.prompt
     const review = call.name === 'verifier' && (writing || !!recoveryRoot || !!rules.length)
     const deep = review && rules.length > 0
-    const inventory = restricted && review && builds ? reviewInventory() : undefined
+    const inventory = restricted && review && builds ? reviewInventory(!!reviewFrameBytes) : undefined
     const batchReview = acp && windowed && inventory ? inventory.pending : undefined
+    if (reviewFrameBytes && call.name==='verifier' && !batchReview) throw Error('未建立受限 ACP 验收')
     const diagnostics: string[] = []
     const required = review ? replay.list() : []
     if (review) replay.assertReady()
@@ -611,9 +619,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         ledger?.bind(audit.publication,audit.names)
         const omitted = inventory!.bind(audit.names,merged)
         if (omitted.length) lines.push('此次候选未附全部修改后的源码。' +
-          (batchReview?'批准前必须读完以下每个合并文件的全文。可在独立实测后用 read_changes({}) 一次取得尚缺的全部源码，逐项检查后再裁决。也可用 read_source 分批查阅。':
+          (reviewFrameBytes?'完成独立实测后用 read_changes({}) 检查全部源码。超出输入上限时，逐段独立验收并返回全部分段结论。结合跨文件约束和实测作最终裁决。有缺陷或无法确认时退回或阻塞。':
+            batchReview?'批准前必须读完以下每个合并文件的全文。可在独立实测后用 read_changes({}) 一次取得尚缺的全部源码，逐项检查后再裁决。也可用 read_source 分批查阅。':
             '批准前必须用 read_source 读完以下每个合并文件的全文（可分批）。') +
-          (windowed?'一次一个文件，若返回 pages 则用 page 依次取齐剩余页，页码从 1 开始。':'') +
+          (windowed && !reviewFrameBytes?'一次一个文件，若返回 pages 则用 page 依次取齐剩余页，页码从 1 开始。':'') +
           '预备阶段的原文、路径和作者报告不算本轮交付内容。' + JSON.stringify(omitted))
         const tag = '第 ' + audit.turn + ' 轮 · ' + audit.publication.slice(0,24)
         work({kind:'review',detail:'全量写回清单已核对 · ' + audit.names.length + ' 项 · ' + tag})
@@ -942,6 +951,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         try {
           const task:Resource = {
             model:route.model!, effort, role:call.name, prompt, tools, batchReview,
+            reviewFrameBytes:batchReview ? reviewFrameBytes : undefined,
             schema:coordinator ? planning : deep ? reviewSchema : concise ? completion : reply,
             sample:meter?.sample,
             observe:row => receive!(JSON.stringify(row) + '\n'),
@@ -956,6 +966,12 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               meter?.spawned()
             })
             stdout=response.answer
+            if (task.reviewFrameBytes) {
+              const delivery=JSON.parse(stdout)
+              if (!delivery.blocked && !delivery.to?.length) inventory!.confirmDelivery()
+              if (response.metrics.reviewSections) work({kind:'review',detail:
+                '已分段验收源码 · '+response.metrics.reviewSections+' 段 · 未解决 '+response.metrics.unresolvedSections+' 段'})
+            }
             if(meter && response.metrics.references) work({kind:'run',detail:
               'ACP 重复观测累计引用 '+response.metrics.references+' 次，模型输入正文减少 '+response.metrics.referenceBytes+' B'})
             if(meter && response.metrics.deltaFrames) work({kind:'run',detail:
