@@ -381,7 +381,10 @@ export function capabilities(g: Grants) {
           install()
           savedChecks = true
         }
-        if (savedChecks || script !== undefined)
+        // Complete typed edits have all inputs to run their public examples.
+        // Never turn a partial write or a prior script failure into a receipt.
+        const fullContract = g.prepareChecks && lastScript === undefined && names.length === granted.size
+        if (savedChecks || script !== undefined || fullContract)
           return JSON.stringify({ applied:true, files:names, ...await selftest(signal,script) })
         if (!g.draft) return JSON.stringify({ applied: true, files: names })
         testing = true

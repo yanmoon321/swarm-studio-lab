@@ -3,9 +3,12 @@ import { checkName } from './swarm-work.js'
 
 // A separate per-call ledger. Only the orchestrator can append actual L1 and
 // probe results. Keep submitted inputs and tool outputs off the public board.
-// The reviewer still has to supply a concrete method and finding for each K.
+// The reviewer selects the supporting measurement or describes a manual
+// method, and always supplies a concrete finding for each K.
 // The immutable requirement is the expectation, never a verifier paraphrase.
-export function measurements(rules: string[], required: string[], owners: Map<string, readonly string[]>) {
+export function measurements(rules: string[], required: string[], owners: Map<string, readonly string[]>,
+  evidence?: (index:number) => {module:string; method:string} | undefined,
+  moduleRules: readonly string[] = []) {
   const ids = rules.map((_,i) => 'K' + (i+1))
   const commands = new Map<string,number>()
   const assignment = new Map(owners)
@@ -45,11 +48,23 @@ export function measurements(rules: string[], required: string[], owners: Map<st
       if (approved !== true || !findings || typeof findings !== 'object' || Array.isArray(findings) ||
           Object.keys(findings).length !== ids.length || Object.hasOwn(reply,'checks'))
         throw Error('验收者未逐项确认本轮结论')
+      const cited = new Set<string>()
       const checks = ids.map((id,i) => {
         const item = findings[id]
         if (!item || !Object.hasOwn(item,'method') || !Object.hasOwn(item,'observed') ||
             Object.keys(item).length !== 2) throw Error(id + ' 缺少独立方法与实测')
-        return { id, expected:rules[i], method:item.method, observed:item.observed, passed:true }
+        let method = item.method
+        if (typeof method === 'number') {
+          const row = Number.isSafeInteger(method) && method >= 1 && method <= count && evidence?.(method)
+          if (!row || (moduleRules.length && row.module !== moduleRules[i]))
+            throw Error(id + ' 缺少本轮对应模块的新独立实测')
+          const fact = String(item.observed).normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu,'')
+          if (cited.has(fact)) throw Error('实测序号不能代替不同的逐项依据')
+          cited.add(fact)
+          method = row.method
+        } else if (evidence && typeof method === 'string' && /^\s*#?\d+\s*$/.test(method))
+          throw Error(id + ' 实测序号须为整数')
+        return { id, expected:rules[i], method, observed:item.observed, passed:true }
       })
       // Preserve the same coverage validator even when a source line reference
       // makes two otherwise identical methods look different.

@@ -101,6 +101,9 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
   // Private to this verifier. A successful batch can be inspected without
   // executing it twice, affecting freshness, or trusting a remembered input.
   const receipts: string[] = []
+  // Only the host can attest to a new, independently checked invocation.
+  // Never export private arguments, expected values or field names to the board.
+  const evidence: ({module:string; method:string} | undefined)[] = []
   // Public examples may be run again, never the sole "fresh" evidence.
   const prior = [...archive.flat() as Spec[], ...(options.publicInputs ?? [])]
   let count = 0
@@ -124,7 +127,7 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
         if (!modules.has(spec.module) && !endpoint(spec.module,spec.member)) return fail('module',i)
       }
     } catch { return fail('format') }
-    const fresh = retry || cases.some(s => !prior.some(old => old.module === s.module &&
+    const fresh = cases.map(s => !prior.some(old => old.module === s.module &&
       old.member === s.member && equal(old.args, s.args)))
     const id = randomUUID()
     const calls = cases.map(({module:name,member,args,expect,pure,keys,raises}) =>
@@ -172,15 +175,22 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
           ? fail(frame.kind,frame.rows.length) : fail('receipt')
       if (frame.kind !== 'complete') return fail('receipt')
     } catch { return fail('receipt') }
-    if (!fresh) return fail('format',undefined,'需要至少一个新的实参组合')
+    if (!retry && !fresh.some(Boolean)) return fail('format',undefined,'需要至少一个新的实参组合')
     for (const slot of covered) missing.delete(slot)
     if (retry) return {passed:true, count:cases.length}
     const start = count + 1
     count += cases.length
     report(true)
-    for (const [i,call] of calls.entries())
+    for (const [i,call] of calls.entries()) {
       receipts.push(JSON.stringify({index:start+i, module:call.name, member:call.member, args:call.args,
         fields:call.fields, pure:!!call.pure, raises:!!call.raises, matched:true}))
+      evidence.push(fresh[i] ? {
+        module:call.name,
+        method:'独立断言 #' + (start+i) + ' · ' + call.args.length + ' 个实参 · ' +
+          (call.raises ? '异常类型匹配' : call.fields.length + ' 项返回值匹配') +
+          (call.pure ? ' · 核对输入不变' : ''),
+      } : undefined)
+    }
     return {passed:true, count:cases.length, first:start, last:count, arities:calls.map(c=>c.args.length),
       outstanding:[...missing.values()]}
   }
@@ -226,6 +236,11 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
         throw Error('本轮无可读的该序号通过凭据')
       return receipts[index-1]
     },
-    close() { closed = true; receipts.length = 0; stop.abort() },
+    evidence(index:number) {
+      if (!closed && !active && !parent.aborted && Number.isSafeInteger(index) && index > 0)
+        return evidence[index-1]
+      return undefined
+    },
+    close() { closed = true; receipts.length = evidence.length = 0; stop.abort() },
   }
 }

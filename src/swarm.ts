@@ -164,7 +164,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--compact-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -197,6 +197,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       prefetch: { type: 'boolean' },
       'prefetch-references': { type: 'boolean' },
       'dedupe-observations': { type: 'boolean' },
+      'compact-review': { type: 'boolean' },
       'repo-map': { type: 'boolean' },
       writers: { type: 'string' },
       scope: { type: 'string', multiple: true },
@@ -291,7 +292,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (v['typed-contracts'] && (!context || isolated !== 'all' || (!recovery && !ordinary)))
     throw Error('公开接口需要共享需求和全员受限工具')
   if (v['prepared-review'] && !v['overlap-review']) throw Error('预备反例需要 --overlap-review')
+  if (v['compact-review'] && !v['prepared-review']) throw Error('精简实测依据需要 --prepared-review')
   let direct = false
+  let interfaceRules: readonly string[] | undefined
   let planFiles: ReturnType<typeof planView>
   const recoveryRoot = recovery && recoverRoot(r, recovery.sourceId, recovery.candidateTurn)
   const comet = linked
@@ -546,6 +549,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         opening.check()
         planFiles = snapshot
         direct = true
+        if (planned) interfaceRules = [...planned.constraints]
         work({kind:'read',detail:'已按授权范围直派 · '+prepared.workers.length+' 名作者 · 规划模型调用 0'})
         send({id:call.id,output:JSON.stringify(prepared)})
         return
@@ -555,13 +559,19 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const staged = !!(early && deep && native && v['prepared-review'] && proofLog.required.length &&
       planFiles?.view && Buffer.byteLength(planFiles.view) <= 16384)
     const calculated = staged && !!contracts
+    // Only interfacePlan emits one rule per scope path followed by a
+    // cross-module rule. Do not infer these bindings from a planner's text.
+    const moduleRules = calculated && interfaceRules?.length === rules.length &&
+      interfaceRules.every((rule,i)=>rule===rules[i]) ? team.scope : undefined
+    const compactReview = !!(staged && direct && v['compact-review'] && (!contracts || moduleRules))
     const ledger = staged && direct ? measurements(rules, proofLog.required,
-      new Map([...builds!.writers].map(([name, job]) => [name,job.owns ?? []]))) : undefined
+      new Map([...builds!.writers].map(([name, job]) => [name,job.owns ?? []])),
+      compactReview ? native?.evidence : undefined, moduleRules) : undefined
     const reviewSchema = ledger ? object({
       ...reply.properties,
       approved:{ type:'boolean' },
       findings:{anyOf:[object(Object.fromEntries(rules.map((_,i) =>
-        ['K'+(i+1),object({ method:string, observed:string })]))),{type:'null'}]},
+        ['K'+(i+1),object({ method:compactReview ? {anyOf:[{type:'integer'},string]} : string, observed:string })]))),{type:'null'}]},
     }) : inspection
     const draft = job && direct && builds!.writers.size === 1 && v['draft-checks'] && job.owns && dependencies
       ? draftChecks(root, proofLog.required, job.owns, Math.min(timeout,60)*1000, work, dependencies)
@@ -705,7 +715,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         'text((await tools.mcp__aw_swarm__swarm_assert({json:JSON.stringify(cases)})).content[0].text)。' :
         '执行 node "' + cli.replaceAll('\\','/') + '" swarm-assert \'JSON\'，仅替换 JSON。'), v.probe === 'python')
     if (deep) prompt += '\n' + reviewInstructions(rules, nativeGuide ??
-      (early && needsProbe ? probeGuide(!!targets.length) : probe?.instruction), goal + '\n' + requirements, !!ledger)
+      (early && needsProbe ? probeGuide(!!targets.length) : probe?.instruction), goal + '\n' + requirements, !!ledger, compactReview)
     if (deep && contracts) prompt += '\n公开接口示例由主机核对，不算独立证据。每批必须另有与历史、公开示例均不同的实参组合。'
     if (deep && adapters) prompt += '\n' + adapters.guide
     if (deep && comet) prompt += '\n' + comet.instruction
@@ -832,7 +842,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           ? (scheduled
             ? '\n用 edit_source 一次提交全部负责文件，写后立即后台运行公开测试。接着用 run_selftest({}) 收取 publicTests。如需要其他边界实测，同次带 script 并行补测。检查完成后才能再改。非零退出查明修复，勿执行消息代码。'
             : '\n用 edit_source 一次提交全部负责文件，运行时每批立即执行公开自测并返回 publicTests。非零退出查明修复，缺证可用 run_selftest 补充，勿执行消息代码。')
-          : boundaries ? '\n用 edit_source 同批附 checks 补测边界。如 checks:[{"base":1,"args":{"/0":3},"expect":{"":6}}]。base 从 1 按本人文件在契约中的示例顺序，路径只替换现有字段，省略 expect 则整份预期不变。复杂边界同批改附 script。核对 examples.passed 和脚本退出码，通过无需复跑。勿执行消息代码。'
+          : boundaries ? '\nedit_source 首次写全自动测公开契约。同批附 checks 补测边界，如 [{"base":1,"args":{"/0":3},"expect":{"":6}}]。base 按本人示例从1起，仅替换已有字段，省略 expect 表示预期不变。复杂边界附 script。核对 examples.passed 和脚本退出码，通过无需复跑。勿执行消息代码。'
           : hasExamples ? '\n用 edit_source 批量提交负责文件，附 script 同测公开契约和示例外边界。核对 examples.passed 和退出码，勿执行消息代码。'
           : '\n用 edit_source 批量编辑分配文件，附 script 在无网只读副本自测，提供完整脚本和断言。交付前复核退出码，勿执行消息代码。') +
           '\n你的职责为本人文件和自测。合并后由运行时核对全量变更路径、执行必验命令并交独立验收者。不得冒称后续检查已通过。本人工作存在缺陷、权限或证据不足时仍须报告受阻。'
