@@ -201,6 +201,27 @@ daemon 仍保存完整事件，工作成员可随时用 `swarm_read(full=true)` 
 
 候选变化清单只用来定位复核重点。每轮独立验收仍执行全部必验命令与共同约束，复跑记录的失败输入，并另行构造新的独立断言。未能保留必要证据时阻止以新断言替代历史失败。
 
+### 从本地记录核算交付成本
+
+在仓库根目录运行 `node scripts/swarm-cost.mjs`，通过标准输入提供 UTF-8 JSON，最大 16 MiB。工具仅输出按平台、模型和推理档位分组的 JSON，不扫描登录目录。PowerShell 示例中的单价只是算例。
+
+```powershell
+@'
+{
+  "runs": [{
+    "provider": "codex", "model": "gpt-6.2-sol", "effort": "low",
+    "firstPass": true, "delivered": true, "wallMs": 2000,
+    "calls": [{"usage": {"input_tokens": 100, "cached_input_tokens": 70, "output_tokens": 5}}]
+  }],
+  "prices": {"codex/gpt-6.2-sol/low": [2.5, 0.25, 2.5, 10]}
+}
+'@ | node scripts/swarm-cost.mjs
+```
+
+- 每次同一模型、同一档位的尝试占一行。调用方标明首过、最终交付与耗时。失败也要录入。修正后成功时用 `firstPass: false` 和 `delivered: true`，将修正的调用和耗时一并计入。一次尝试内的 `calls` 按调用去重，每次放一个 `--metrics` 的「调用统计」work 事件或其 JSON 正文。缺失的调用用 `null` 占位。不要把整段事件流、厂商原始累计值或原始消息直接混入。
+- `prices` 可省略。每百万单价依次为普通新输入、缓存读、缓存写、输出。输入总数已包含缓存读和写，输出已含推理。缺省写入计数按 0 处理。未知费率、计量不全、未经差分的续接读数均不估价。核对 `measured` 和 `calls`，没有成功交付时每次交付成本为 `null`。
+- `cacheShare` 是总缓存读除以总输入。每组成本和耗时均含失败，除以成功次数得到 `costPerDelivery` 和 `msPerDelivery`。P50 / P95 使用最近秩法。`context.maxGrowth` 是单个有效请求序列的最大首末输入差，`tight` 是末次窗口占用达到 87.5% 的报告数。缺少观测时检查 `profiles` 和 `samples`。同一角色不跨调用推断上下文。费用为指定价格的估值，不能证明订阅扣量。
+
 ## Comet 联动
 
 用户指定 Comet 或续接该变更时，主会话按官方技能完成 Shape、审批和工作区选择。只要需要协作，默认使用 Swarm。普通委派不探测或推进项目中的 Comet 变更。本地启动脚本让当前会话使用项目依赖中的 Comet CLI，不需要全局安装。
