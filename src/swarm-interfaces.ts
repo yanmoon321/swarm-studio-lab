@@ -3,7 +3,7 @@ import { visit } from 'jsonc-parser'
 import { z } from 'zod'
 import { hash } from './workspace.js'
 import { nativeProbe, probeModule } from './swarm-native-probe.js'
-import { safeMessage, sourceView } from './swarm-work.js'
+import { safeMessage, sourceBundle } from './swarm-work.js'
 import { authorVariants, type Example } from './swarm-variants.js'
 import type { NodeDependencies } from './swarm-deps.js'
 
@@ -140,19 +140,19 @@ export function interfaces(document:string, scope: readonly string[], language: 
 
 // The author may attest to completion, never to a test outcome. Both the
 // short reply and upstream access are tied to the actual last tested bytes.
-export function selfTestRecord(paths:readonly string[], needExamples:boolean) {
+export function selfTestRecord(paths:readonly string[], needExamples:boolean, wide=false) {
   const own = [...paths]
   let checked: string | undefined
   return {
     tested(rows:Pair[],ok:boolean,examples:boolean) {
       if (!ok) { checked = undefined; return }
-      const text = sourceView('',own,256*1024,new Map(rows))
+      const text = sourceBundle('',own,wide,new Map(rows))
       const digest = text ? hash(text) : undefined
       checked = needExamples && !examples && checked !== digest ? undefined : digest
     },
     revision(root:string) {
       if (!checked) return
-      const text = sourceView(root,own,256*1024)
+      const text = sourceBundle(root,own,wide)
       if (text && hash(text) === checked) return {digest:checked,rows:new Map<string,string>(JSON.parse(text))}
       return undefined
     },
@@ -168,7 +168,7 @@ export function selfTestRecord(paths:readonly string[], needExamples:boolean) {
 // Run-local immutable projections. A recipient can only observe paths already
 // in its manifest. No live directory handle, writer workspace or symlink is
 // shared. A new turn revokes the whole old revision before any asynchronous work.
-export function upstream(manifest:readonly string[], authors:ReadonlyMap<string, readonly string[]>, typed:readonly string[] = []) {
+export function upstream(manifest:readonly string[], authors:ReadonlyMap<string, readonly string[]>, typed:readonly string[] = [], wide=false) {
   const permitted = new Set(manifest), owned = new Map<string,readonly string[]>()
   const revisions = new Map<string,{digest:string; rows:Map<string,string>}>()
   const generation = new Map<string,number>()
@@ -185,7 +185,7 @@ export function upstream(manifest:readonly string[], authors:ReadonlyMap<string,
       generation.set(name,id)
       revisions.delete(name)
       const needExamples = own.some(path => typed.includes(path))
-      const record = selfTestRecord(own,needExamples)
+      const record = selfTestRecord(own,needExamples,wide)
       let done = false
       return {
         tested(rows:Pair[],ok:boolean,examples:boolean) {
@@ -223,7 +223,7 @@ export function upstream(manifest:readonly string[], authors:ReadonlyMap<string,
             }
             if (files.length) mounts.push({author,files,digest:rev.digest})
           }
-          const view = sourceView('',[...sources.keys()],256*1024,sources)
+          const view = sourceBundle('',[...sources.keys()],wide,sources)
           if (!view) throw Error('上游视图过大或不可读，请分批读取')
           return {rows:JSON.parse(view) as Pair[],mounts}
         },

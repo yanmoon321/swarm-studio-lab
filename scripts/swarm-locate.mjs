@@ -2,9 +2,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {pathToFileURL} from 'node:url'
-import ts from 'typescript'
+import {declarations} from '../dist/swarm-source.js'
 import {git} from '../dist/swarm-checkout.js'
-import {sourcePath,sourceView} from '../dist/swarm-work.js'
+import {sourcePath,sourceView,sourceBundle} from '../dist/swarm-work.js'
 
 const budget = 8192
 const usage = 'node scripts/swarm-locate.mjs <Git 根目录> <导出名...> [--excerpt]'
@@ -37,26 +37,15 @@ export function locate(directory, symbols, excerpt = false) {
   const results = new Map(names.map(n => [n,[]]))
   let remaining = budget, skipped = 0
   for (const name of candidates) {
-    // The ordinary 96 KiB file limit and whole-file secret checks apply
-    // even when the output contains only a small declaration.
-    const safe = sourceView(root,[name],196608)
+    // Use the same full-file eligibility checks as restricted editing.
+    const safe = sourceBundle(root,[name],true)
     if (!safe) { skipped++; continue }
     const [[,body]] = JSON.parse(safe)
-    const unit = ts.createSourceFile(name,body,ts.ScriptTarget.Latest,false)
-    if (unit.parseDiagnostics.length) { skipped++; continue }
-    const imports = unit.statements.filter(ts.isImportDeclaration)
-    const matches = new Map()
-    for (const s of unit.statements) {
-      if (!s.modifiers?.some(m=>m.kind===ts.SyntaxKind.ExportKeyword)) continue
-      const declarations = ts.isVariableStatement(s) ? s.declarationList.declarations : [s]
-      for (const d of declarations) {
-        if (!d.name || !ts.isIdentifier(d.name) || !results.has(d.name.text)) continue
-        const key = d.name.text
-        if (!matches.has(key)) matches.set(key,new Set())
-        matches.get(key).add(s)
-      }
-    }
+    const parsed=declarations(name,body)
+    if (!parsed) { skipped++; continue }
+    const {unit,imports,symbols:matches}=parsed
     for (const [key,statements] of matches) {
+      if (!results.has(key)) continue
       const lines = [...statements].map(s => unit.getLineAndCharacterOfPosition(s.getStart(unit)).line+1)
       const item = {file:name,lines}
       if (excerpt) {

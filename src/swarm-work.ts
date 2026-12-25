@@ -224,12 +224,12 @@ export function codexStream(
 
 const protectedPath =
   /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.ssh\/|\.npmrc|\.netrc|\.aws\/|\.agent-workflow\/|id_rsa|id_ed25519)|(?:\.pem|\.pfx|\.key|\.p12|\.jks|\.kdbx)$|credential|password|secret|token|auth\.json/i
-function read(root: string, rel: string) {
+function read(root: string, rel: string, maxBytes = 96 * 1024) {
   try {
     const src = file(root, rel)
     const stat = fs.lstatSync(src, { throwIfNoEntry: false })
     if (!stat) return null
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 96 * 1024) return
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes) return
     const data = fs.readFileSync(src, 'utf8')
     if (/[\0\u001b\ufffd]/.test(data) || pem.test(data) || sensitive(data)) return
     return data
@@ -320,15 +320,16 @@ export function sourcePath(rel: string) {
 // Keep the exact data used for diffing, confined to one opening prompt.
 // Ineligible, partial or expensive views fall back to ordinary inspection.
 export function sourceView(root: string, files: string[], limit: number,
-  snapshots?: ReadonlyMap<string, string | null>) {
+  snapshots?: ReadonlyMap<string, string | null>, wide = false) {
   if (!files.length || files.length > 12) return
   const data: [string, string][] = []
   for (const name of files) {
     const rel = name.split(path.sep).join('/')
     if (!sourcePath(rel)) return
-    const value = snapshots ? snapshots.get(rel) : read(root, rel)
+    const value = snapshots ? snapshots.get(rel) : read(root, rel, wide ? 512 * 1024 : undefined)
     if (typeof value !== 'string' || Buffer.byteLength(value) > limit ||
-        (snapshots && (pem.test(value) || sensitive(value))) ||
+        (wide && Buffer.byteLength(value) > 512 * 1024) ||
+        (snapshots && (/[\0\u001b\ufffd\p{Cs}]/u.test(value) || pem.test(value) || sensitive(value))) ||
         /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value)) return
     data.push([rel, value])
   }
@@ -336,12 +337,19 @@ export function sourceView(root: string, files: string[], limit: number,
   return Buffer.byteLength(json) <= limit ? json : undefined
 }
 
-export function trackFiles(root: string, files: string[], emit: Emit) {
+// Host-only snapshots for self-tests and comparison. Never send a wide
+// bundle as a prompt or a tool response.
+export function sourceBundle(root:string, files:string[], wide=false, snapshots?:ReadonlyMap<string,string>) {
+  return sourceView(root,files,wide ? 2*1024*1024 : 256*1024,snapshots,wide)
+}
+
+export function trackFiles(root: string, files: string[], emit: Emit, wide = false) {
+  const limit=wide ? 512*1024 : undefined
   const snapshots = new Map<string, string | null>()
   for (const name of files.slice(0, 32)) {
     const rel = name.split(path.sep).join('/')
     if (!safeRelativePath(rel)) continue
-    const previous = read(root, rel)
+    const previous = read(root, rel,limit)
     if (previous !== undefined) snapshots.set(rel, previous)
   }
   // A shell can update files without emitting a file_change event. Only
@@ -351,14 +359,14 @@ export function trackFiles(root: string, files: string[], emit: Emit) {
   function checkpoint() {
     atRead = new Map()
     for (const file of snapshots.keys()) {
-      const value = read(root, file)
+      const value = read(root, file,limit)
       if (value !== undefined) atRead.set(file, value)
     }
   }
   function finish() {
     let changedAfterRead = false
     for (const [file, previous] of snapshots) {
-      const current = read(root, file)
+      const current = read(root, file,limit)
       // A previously observable file may have become too large or sensitive.
       // This invalidates the earlier view without disclosing any contents.
       if (current !== atRead.get(file)) changedAfterRead = true

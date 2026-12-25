@@ -8,7 +8,8 @@ import { intents } from './swarm-mail.js'
 import { sandboxRun } from './swarm-sandbox.js'
 import { variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
-import { sourcePath, sourceView, safeMessage, type Work } from './swarm-work.js'
+import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
+import { sourcePages, sourceWindows, type Query } from './swarm-source.js'
 import type { Capability } from './swarm-exchange.js'
 
 type ExampleResult = {
@@ -29,6 +30,7 @@ type Grants = {
   privateDir: string
   checkRead?: () => void
   received?: (names: readonly string[]) => void
+  windows?: {hints:string; planning?:boolean; attach?:(text:string)=>void}
   inspect?: (index: number) => string
   prepareCases?: boolean
   deriveCases?: boolean
@@ -284,18 +286,29 @@ export function capabilities(g: Grants) {
   const retrieve = (names: string[]) => {
     g.checkRead?.()
     if (!names.length || names.some((n) => !selected.has(n))) throw Error('仅可读取授权源码')
-    const result = sourceView(root, names, 256 * 1024)
+    const result = sourceBundle(root, names, !!g.windows)
     if (!result) throw Error('本轮源码已变化、过大或不宜附挂')
     return JSON.parse(result) as [string, string][]
   }
+  const windows=g.windows && (granted.size || (g.windows.planning && !g.received && !g.assert && !g.early))
+    ? sourceWindows(g.windows.hints,!!granted.size) : undefined
+  const page=sourcePages(g.received)
+  const positive=z.number().int().positive().max(524288)
+  const locate=windows ? {line:positive.optional(),column:positive.optional(),count:positive.optional(),
+    symbol:string.min(1).max(128).optional(),find:string.min(1).max(256).optional()} : {}
+  const pages=g.windows && !windows ? {page:positive.optional()} : {}
   tools.push(
     capability(
       'read_source',
+      (windows ? 'Read exact source windows. One file with symbol, literal find, or one-based line with optional count and UTF-16 column. For ambiguous matches choose a line. '+
+        (granted.size ? 'Use the returned window for editing. ' : '') :
+        g.windows ? 'Read full sources. For paged results, read every page by number with one file at a time. ' : '') +
       'Read selected sources. Empty files lists available paths.' +
         (g.overlay ? ' Includes committed peer snapshots. Empty list also shows current mounts.' : ''),
-      z.strictObject({ files: z.array(string).max(12) }),
-      async ({ files }) => {
+      z.strictObject({ files: z.array(string).max(12), ...locate,...pages }),
+      async ({ files, ...query }) => {
         g.checkRead?.()
+        if (Object.keys(query).length && files.length!==1) throw Error('定位时需要明确一个文件')
         work({ kind: 'read', detail: '查阅已选源码' })
         if (!files.length) {
           if (!g.overlay) return JSON.stringify([...selected])
@@ -303,7 +316,14 @@ export function capabilities(g: Grants) {
           return JSON.stringify({files:[...selected],mounts})
         }
         const current = retrieve(files)
-        const payload = JSON.stringify(g.overlay?.(current).rows ?? current)
+        const rows=g.overlay?.(current).rows ?? current
+        const {page:requested,...location}=query as Query & {page?:number}
+        if (windows) return windows.open(rows,location)
+        const payload = JSON.stringify(rows)
+        if (g.windows && (requested!==undefined || Buffer.byteLength(payload)>256*1024)) {
+          if (rows.length!==1) throw Error('内容过大，请逐文件读取')
+          return page(rows[0][0],rows[0][1],requested ?? 1)
+        }
         g.received?.(files)
         return payload
       },
@@ -311,6 +331,7 @@ export function capabilities(g: Grants) {
   )
   if (!granted.size) return tools
   const initial = new Map(retrieve([...granted]))
+  if (windows) g.windows?.attach?.(windows.open([...initial]))
   let testing = false
   let savedChecks = false
   const source = string.min(1).max(32768)
@@ -328,11 +349,13 @@ export function capabilities(g: Grants) {
   const tip = g.prepareChecks
     ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result.'
     : ''
-  const change = z.strictObject({ file: string, before: string.optional(), text: string.max(96000) })
+  const change = z.strictObject({ file: string,
+    ...(windows ? {window:string.min(1),before:string.min(1)} : {before:string.optional()}),
+    text: string.max(96000) })
   tools.push(
     capability(
       'edit_source',
-      (g.draft
+      (windows ? 'Use file, window, exact unique nonempty before inside that window, and replacement text. No whole-file writes. Read again after editing.' : g.draft
         ? 'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.'
         : 'Batch assigned files once each. Replace unique before or write whole file. Optional run_selftest script or reuse:true runs after success.') + tip,
       z.strictObject({ edits: z.array(change).min(1).max(12), ...extra, ...inline }),
@@ -349,24 +372,36 @@ export function capabilities(g: Grants) {
         )
         const install = checks === undefined ? undefined : g.prepareChecks!(checks)
         const pending = []
-        for (const { file: name, before, text } of edits) {
+        for (const edit of edits) {
+          const {file:name,text}=edit
+          const before='before' in edit ? edit.before : undefined
+          const handle='window' in edit ? edit.window : undefined
           const current = retrieve([name])[0][1]
           if (current !== initial.get(name)) throw Error('写前源码被并发修改')
           if (
-            before !== undefined &&
+            !windows && before !== undefined &&
             (!before || !current.includes(before) || current.indexOf(before) !== current.lastIndexOf(before))
           )
             return JSON.stringify({ applied: false, reason: 'before 必须唯一匹配', file: name })
-          const body = before === undefined ? text : current.replace(before, () => text)
+          if (windows && (!before || !handle)) throw Error('需要片段编号和唯一原文')
+          const body = windows
+            ? windows.replace(name,current,handle!,before!,text)
+            : before === undefined ? text : current.replace(before, () => text)
+          if (body===undefined) return JSON.stringify({applied:false,reason:'before 必须在片段中唯一匹配',file:name})
           if (
             !body.trim() ||
             /[\0\u001b\ufffd\p{Cs}]/u.test(body) ||
-            !sourceView(root, [name], 256 * 1024, new Map([[name, body]])) ||
-            Buffer.byteLength(body) > 96000 ||
+            !sourceBundle(root, [name], !!windows, new Map([[name, body]])) ||
+            (!windows && Buffer.byteLength(body) > 96000) ||
             safeMessage(body) !== body.replaceAll('\r\n', '\n')
           )
             throw Error('源码内容不适合受限写入')
           pending.push({ name, body })
+        }
+        if (windows) {
+          const all=new Map(retrieve([...selected]))
+          for (const {name,body} of pending) all.set(name,body)
+          if (!sourceBundle('',[...selected],true,all)) throw Error('修改后完整快照超限')
         }
         for (const { name, body } of pending) {
           const target = file(root, name)
@@ -375,6 +410,7 @@ export function capabilities(g: Grants) {
             throw Error('写前源码已变化')
           save(target, body, st.mode & 0o777)
           initial.set(name, body)
+          windows?.invalidate(name)
           work({ kind: 'write', detail: '已更新负责文件', file: name })
         }
         if (install) {

@@ -6,7 +6,8 @@ import { pathToFileURL } from 'node:url'
 import { file, hash, meta, runtimeDir } from './workspace.js'
 import { generatedGuide } from './managed-instructions.js'
 import { bundledSkills } from './skills.js'
-import { sourcePath, sourceView } from './swarm-work.js'
+import { sourceBundle, sourcePath, sourceView } from './swarm-work.js'
+import { sourceOpening } from './swarm-source.js'
 
 // Git normally inherits the invoking repository's index and object directories
 // when launched from a hook. No such paths should reach an isolated checkout.
@@ -99,7 +100,7 @@ export function authorReferences(root: string, plan: { files: string[]; view: st
 // In a nested tree select a bounded set from the *tracked* index only.
 // A path match influences context, never write scope. A large project with
 // no unambiguous file references falls back to interactive discovery.
-function mappedView(cwd: string, document: string, hints: string, merged: boolean) {
+function mappedView(cwd: string, document: string, hints: string, merged: boolean, scope?:readonly string[]) {
   const index = git(cwd, 'ls-files', '-v', '--stage', '-z', '--', '.',
     ':(top,exclude,icase,literal)' + meta).split('\0').filter(Boolean)
   if (index.length > 50000) return
@@ -130,18 +131,28 @@ function mappedView(cwd: string, document: string, hints: string, merged: boolea
     files = mentioned
     view = sourceView(cwd,files,limit)
   }
+  let full:string|undefined
+  if (scope?.length && (!view || scope.some(n=>!files.includes(n)))) {
+    if (merged || status.length || scope.some(n=>!names.includes(n))) return
+    // Explicit host paths plus the same unambiguous read-only references.
+    // Never derive write scope or a version fingerprint from a snippet.
+    files=[...new Set([...scope,...mentioned])]
+    full=sourceBundle(cwd,files,true)
+    if (!full) return
+    view=sourceOpening(JSON.parse(full),hints)
+  }
   if (!view || status.some(line => !merged || !line.startsWith(' M ') || !files.includes(line.slice(3)))) return
   const modes = files.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
   const version = JSON.stringify([git(cwd,'rev-parse','--verify','HEAD^{commit}'),hash(index.join('\0')),files,modes])
-  return {view,version,files,status,guide:false, eligible:names.length}
+  return {view,version,files,status,guide:false, eligible:names.length,full}
 }
 
 // Only an explicitly opted-in, small, clean Git root is sent to the planner.
 // A local config, another document, ignored source or dirty state never becomes
 // an extra attachment. Larger trees retain the usual interactive discovery.
-export function planView(root: string, document: string, mapHints?: string) {
+export function planView(root: string, document: string, mapHints?: string, scope?:readonly string[]) {
   function read(cwd: string, merged = false) {
-    if (mapHints !== undefined) return mappedView(cwd,document,mapHints,merged)
+    if (mapHints !== undefined) return mappedView(cwd,document,mapHints,merged,scope)
     const names: string[] = []
     const bundles: ('.agents' | '.claude')[] = []
     let guide = false
@@ -177,24 +188,25 @@ export function planView(root: string, document: string, mapHints?: string) {
     if (!view) return
     const modes = names.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
     const version = JSON.stringify([git(cwd, 'rev-parse', '--verify', 'HEAD^{commit}'), index, names, modes, extra])
-    return { view, version, files: names, status, guide, eligible:names.length }
+    return { view, version, files: names, status, guide, eligible:names.length, full:undefined }
   }
   let initial
   try { initial = read(root) } catch { return }
   if (!initial) return
-  const { version, view, files } = initial
+  const { version, view, files, full } = initial
   return {
-    view, files,
+    view, files, windowed:!!full,
     note: mapHints !== undefined
       ? '仅列出已跟踪源码中 ' + files.length + '/' + initial.eligible + ' 个符合筛选条件的文件。不含配置、项目指引及忽略项，仍须遵循项目指引，缺失处自行补查。'
       : initial.guide ? '已核对原装 AGENTS.md 和配套技能，与本机包一致，下文所有清单均排除这些文件。仍须遵循适用的项目指引，按需查阅。' : '',
     check() {
       const now = read(root)
-      if (now?.version !== version || now.view !== view) throw Error('规划时的 Git 版本或源文件已变更，请重新规划')
+      if (now?.version !== version || now.view !== view || now.full!==full) throw Error('规划时的 Git 版本或源文件已变更，请重新规划')
     },
     // A fresh comparison from the actual assembled worktree, never writer
     // reports. Only ordinary, tracked edits can be represented without loss.
     candidate(cwd: string) {
+      if (full) return // Require post-merge full reads, never pass a window as evidence.
       try {
         const now = read(cwd, true)
         if (now?.version !== version) return

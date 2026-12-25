@@ -144,4 +144,4 @@ const board = [
 ].join('\n')
 const context = restoreContext(r.root, path.join(r.state, 'swarm', sourceId), source)
 await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, probeGroups, replay, context, candidateTurn,
-  dependencies:profile?.deps, entryDigest:profile?.entries?.digest })
+  dependencies:profile?.deps, entryDigest:profile?.entries?.digest, windows:profile?.windows })

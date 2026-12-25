@@ -27,8 +27,7 @@
     "studio": "node scripts/standalone.mjs studio"
   },
   "devDependencies": {
-    "@types/node": "22.20.8",
-    "typescript": "5.9.3"
+    "@types/node": "22.20.8"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
@@ -37,7 +36,8 @@
     "jsonc-parser": "3.3.1",
     "marked": "18.0.11",
     "yaml": "2.9.1",
-    "zod": "4.6.7"
+    "zod": "4.6.7",
+    "typescript": "5.9.3"
   },
   "bundleDependencies": [
     "@agentclientprotocol/sdk",
@@ -46,6 +46,7 @@
     "jsonc-parser",
     "marked",
     "yaml",
-    "zod"
+    "zod",
+    "typescript"
   ]
 }

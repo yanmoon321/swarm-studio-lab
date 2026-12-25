@@ -55,12 +55,12 @@ export function teamPolicy(r: Repo, requested: string | undefined, configured: W
 // are still delivered in full through sharedContext. The public board only
 // gets line ranges, never a copy of the private document. Unsupported layouts,
 // excessive size or ambiguity delegate the entire plan to the coordinator.
-export function directPlan(scope: string[], document: string, inventory: string) {
+export function directPlan(scope: string[], document: string, inventory: string, windowed=false) {
   if (!scope.length || scope.length > 6 || Buffer.byteLength(document) > 4096) return
   const view = new Map<string,string>(JSON.parse(inventory))
   if (!scope.every(p => view.has(p) && document.includes(p))) return
   const sourceLines = scope.reduce((n,p) => n + view.get(p)!.split('\n').length, 0)
-  if (sourceLines > 240) return
+  if (windowed ? scope.length !== 1 : sourceLines > 240) return
   const clauses: string[] = []
   const lines = document.split(/\r?\n/)
   let heading: number | undefined

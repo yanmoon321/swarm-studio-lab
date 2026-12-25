@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { file, hash, save, templates } from './workspace.js'
-import { checkName, safeMessage, sourceView, type Work } from './swarm-work.js'
+import { checkName, safeMessage, sourceBundle, type Work } from './swarm-work.js'
 import type { NodeDependencies } from './swarm-deps.js'
 import { dependencySnapshot, type Snapshot } from './swarm-snapshot.js'
 
@@ -28,6 +28,7 @@ export function sandboxProfile(
   tools?: string,
   entries?: { names: string[]; digest: string },
   contracts = false,
+  windows = false,
 ) {
   if (!deps && !probe) return
   const data = JSON.stringify({
@@ -37,6 +38,7 @@ export function sandboxProfile(
     tools,
     ...(entries ? { entries } : {}),
     ...(contracts ? { contracts: true } : {}),
+    ...(windows ? { windows: true } : {}),
   })
   save(file(dir, 'sandbox-profile'), data)
   return profilePolicy + hash(data).slice(0, 32)
@@ -68,6 +70,7 @@ export function restoreProfile(dir: string, events: string[]) {
         typeof p.entries.digest !== 'string' ||
         !/^[a-f0-9]{64}$/.test(p.entries.digest))) ||
     (p.contracts !== undefined && (p.contracts !== true || p.tools !== 'all')) ||
+    (p.windows !== undefined && (p.windows !== true || p.tools !== 'all')) ||
     (!p.deps && !p.probe)
   )
     throw Error('无法恢复沙箱扩展策略')
@@ -76,6 +79,7 @@ export function restoreProfile(dir: string, events: string[]) {
     probe: p.probe as string | undefined,
     ...(p.tools ? { tools: p.tools as string } : {}),
     ...(p.contracts ? { contracts: true } : {}),
+    ...(p.windows ? { windows: true } : {}),
     ...(p.entries ? { entries: p.entries as { names: string[]; digest: string } } : {}),
   }
 }
@@ -569,12 +573,13 @@ export function draftChecks(
   limit: number,
   work: (row: Work) => void,
   dependencies: NodeDependencies,
+  wide=false,
 ) {
   if (!commands.length || !commands.every((c) => c === 'vitest run' || /^(?:npx )?tsc --noEmit$/.test(c)))
     return
   let checked: string | undefined
   function fingerprint() {
-    const view = sourceView(root, [...owns], 256 * 1024)
+    const view = sourceBundle(root, [...owns],wide)
     return view && hash(view)
   }
   async function run(signal: AbortSignal) {

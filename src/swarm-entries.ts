@@ -1,12 +1,12 @@
 import { hash } from './workspace.js'
 import { probeModule } from './swarm-native-probe.js'
-import { sourceView } from './swarm-work.js'
+import { sourceBundle } from './swarm-work.js'
 
 // A public adapter may be a useful test target without being writable.
 // Only the caller can authorize it. Bind the exact export, return encoding
 // and original bytes, even for an unpublished candidate or a later retry.
 export function bindEntries(root: string, names: readonly string[] | undefined, language: string | undefined,
-  writable: readonly string[], inventory: readonly string[] | undefined, expected?: string) {
+  writable: readonly string[], inventory: readonly string[] | undefined, expected?: string, wide = false) {
   if (!names?.length && !expected) return
   if (!names?.length || names.length > 6 || !language || (!inventory && !expected))
     throw Error('独立只读入口缺少明确的来源授权')
@@ -21,7 +21,7 @@ export function bindEntries(root: string, names: readonly string[] | undefined, 
     throw Error('只读入口重复')
   const files = [...new Set(entries.map(e=>e.module))]
   function stamp(dir:string) {
-    const view = sourceView(dir,files,256*1024)
+    const view = sourceBundle(dir,files,wide)
     if (!view) throw Error('只读入口缺失或不可核对')
     return hash(JSON.stringify([names,view]))
   }
