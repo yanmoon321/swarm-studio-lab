@@ -5,7 +5,7 @@ import path from 'node:path'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import { withAcp } from './models.js'
+import { openAcp } from './models.js'
 import { stopTree } from './runtime.js'
 import { exchange, type Resource } from './swarm-exchange.js'
 
@@ -40,103 +40,161 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
     if (/^(?:path|home|userprofile|homedrive|homepath|systemroot|windir|pathext|appdata|localappdata|comspec|tmp|temp|tmpdir|lang|lc_all|xdg_config_home|xdg_data_home)$/i.test(key))
       env[key]=value
   }
-  const child=spawn(exe,args,{cwd,env,stdio:['pipe','pipe','ignore'],windowsHide:true,detached:process.platform!=='win32'})
-  child.stdin.on('error',()=>{})
-  const closed=once(child,'close').catch(()=>{})
   const sessions=new Set<string>()
   let active='', buffer='',valid=true
   let currentWindow:{used:number;size:number}|undefined
-  let stopped=false
-  const kill=()=>{
-    if (!stopped && child.pid && child.exitCode===null && child.signalCode===null) {
-      stopped=true
-      stopTree(child.pid)
-      if (child.exitCode===null && child.signalCode===null) child.kill('SIGKILL')
+  let phase='spawn', step=0
+  type Peer = Awaited<ReturnType<typeof openAcp>>
+  function launch() {
+    stop.throwIfAborted()
+    phase='spawn'
+    const child=spawn(exe,args,{cwd,env,stdio:['pipe','pipe','ignore'],windowsHide:true,detached:process.platform!=='win32'})
+    child.stdin.on('error',()=>{})
+    const closed=once(child,'close').catch(()=>{})
+    let stopped=false
+    const kill=()=>{
+      if (!stopped && child.pid && child.exitCode===null && child.signalCode===null) {
+        stopped=true
+        stopTree(child.pid)
+        if (child.exitCode===null && child.signalCode===null) child.kill('SIGKILL')
+      }
+    }
+    const refuse=()=>{valid=false;kill()}
+    stop.addEventListener('abort',kill,{once:true})
+    let peer:Peer|undefined
+    return {
+      async start() {
+        if (!child.pid) throw denied()
+        started(child.pid)
+        phase='initialize'
+        peer=await openAcp(child,{
+          denied:refuse,
+          update({sessionId,update}) {
+            switch(update.sessionUpdate) {
+              case 'agent_message_chunk':
+                if(!active || sessionId!==active || update.content.type!=='text') return refuse()
+                buffer+=update.content.text
+                if(Buffer.byteLength(buffer)>1024*1024)refuse()
+                break
+              case 'usage_update':
+                if(active && sessionId===active)currentWindow={used:update.used,size:update.size}
+                break
+              case 'agent_thought_chunk': case 'available_commands_update':
+              case 'session_info_update': case 'user_message_chunk': case 'notice':
+                break
+              case 'config_option_update': case 'current_mode_update':
+                if(active)refuse()
+                break
+              default:refuse()
+            }
+          },
+        })
+        return peer
+      },
+      get status() {
+        if (child.signalCode!==null) return 'signal'
+        return child.exitCode===null ? 'open' : 'exit-'+child.exitCode
+      },
+      get exited() { return child.exitCode!==null || child.signalCode!==null || !!peer?.connection.signal.aborted },
+      async cleanExit() {
+        if (child.exitCode===null) await Promise.race([closed,delay(200,undefined,{ref:false})])
+        return valid && !stopped && child.exitCode===0 && !child.signalCode
+      },
+      async close() {
+        stop.removeEventListener('abort',kill)
+        peer?.connection.close()
+        child.stdin.end()
+        if (!stopped) await Promise.race([closed,delay(200,undefined,{ref:false})])
+        kill()
+        await closed
+      },
     }
   }
-  const refuse=()=>{valid=false;kill()}
-  stop.addEventListener('abort',kill,{once:true})
+  let processPeer:ReturnType<typeof launch>|undefined
+  let acknowledged=false
   try {
-    if (!child.pid) throw denied()
-    started(child.pid)
+    processPeer=launch()
+    let peer=await processPeer.start()
     const run=exchange(task,stop)
-    return await withAcp(child,async(ctx,init,methods)=>{
+    return await run.run(async frame=>{
+      // Never retry a request. Only a new frame following an acknowledged
+      // close and a clean exit can start a fresh, fully attested peer.
+      step++
+      phase='between-sessions'
+      if (!valid || !processPeer) throw denied()
+      if (processPeer.exited) {
+        if (!acknowledged || !await processPeer.cleanExit()) throw denied()
+        await processPeer.close()
+        stop.throwIfAborted()
+        const current=fs.lstatSync(cwd)
+        if (!current.isDirectory() || current.ino!==dir.ino || current.dev!==dir.dev ||
+            fs.realpathSync.native(cwd)!==cwd || fs.readdirSync(cwd).length) throw denied()
+        processPeer=launch()
+        peer=await processPeer.start()
+      }
+      acknowledged=false
+      const {connection:{agent:ctx},init,methods}=peer
       const attested=init.agentCapabilities?._meta?.[channel]===true
-      return run.run(async frame=>{
-        const entry=await ctx.request(methods.agent.session.new,{cwd,mcpServers:[],_meta:{[channel]:true}})
-        const sessionId=entry.sessionId
-        if (!sessionId||sessions.has(sessionId)) throw denied()
-        sessions.add(sessionId)
-        let config=entry.configOptions??[]
-        const select=async(name:'model'|'effort'|'tools',value:string)=>{
-          const c=field(config,name)
-          if (!c || !supports(c,value)) throw denied()
-          if(c.currentValue!==value) {
-            const response=await ctx.request(methods.agent.session.setConfigOption,{sessionId,configId:c.id,value})
-            config=response.configOptions
-            if(field(config,name)?.currentValue!==value)throw denied()
-          }
+      phase='session'
+      const entry=await ctx.request(methods.agent.session.new,{cwd,mcpServers:[],_meta:{[channel]:true}})
+      const sessionId=entry.sessionId
+      if (!sessionId||sessions.has(sessionId)) throw denied()
+      sessions.add(sessionId)
+      let config=entry.configOptions??[]
+      const select=async(name:'model'|'effort'|'tools',value:string)=>{
+        const c=field(config,name)
+        if (!c || !supports(c,value)) throw denied()
+        if(c.currentValue!==value) {
+          const response=await ctx.request(methods.agent.session.setConfigOption,{sessionId,configId:c.id,value})
+          config=response.configOptions
+          if(field(config,name)?.currentValue!==value)throw denied()
         }
-        try {
-          await select('model',task.model)
-          await select('effort',task.effort)
-          const tools=field(config,'tools')
-          if(tools||!attested) await select('tools','none')
-          if (!valid||field(config,'model')?.currentValue!==task.model||
-              field(config,'effort')?.currentValue!==task.effort||
-              (!attested && field(config,'tools')?.currentValue!=='none')) throw denied()
-          stop.throwIfAborted()
-          currentWindow=undefined
-          active=sessionId
-          buffer=''
-          const result=await ctx.request(methods.agent.session.prompt,{
-            sessionId,prompt:[{type:'text',text:JSON.stringify(frame)}],
-          })
-          if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
-          const reported=result._meta?.[usage]
-          if (reported!==undefined && (!reported||typeof reported!=='object'||Array.isArray(reported))) throw denied()
-          const ratio=result._meta?.[weight]
-          return {text:buffer,window:currentWindow,usage:reported as Record<string,number>|undefined,
-            readWeight:typeof ratio==='number'?ratio:undefined}
-        } finally {
-          active=''
-          buffer=''
-          if(init.agentCapabilities?.sessionCapabilities?.close && valid && !stop.aborted)
-            await ctx.request(methods.agent.session.close,{sessionId})
+      }
+      try {
+        phase='configuration'
+        await select('model',task.model)
+        await select('effort',task.effort)
+        const tools=field(config,'tools')
+        if(tools||!attested) await select('tools','none')
+        if (!valid||field(config,'model')?.currentValue!==task.model||
+            field(config,'effort')?.currentValue!==task.effort||
+            (!attested && field(config,'tools')?.currentValue!=='none')) throw denied()
+        stop.throwIfAborted()
+        currentWindow=undefined
+        active=sessionId
+        buffer=''
+        phase='prompt'
+        const result=await ctx.request(methods.agent.session.prompt,{
+          sessionId,prompt:[{type:'text',text:JSON.stringify(frame)}],
+        })
+        if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
+        const reported=result._meta?.[usage]
+        if (reported!==undefined && (!reported||typeof reported!=='object'||Array.isArray(reported))) throw denied()
+        const ratio=result._meta?.[weight]
+        const answer={text:buffer,window:currentWindow,usage:reported as Record<string,number>|undefined,
+          readWeight:typeof ratio==='number'?ratio:undefined}
+
+        active=''
+        if(init.agentCapabilities?.sessionCapabilities?.close) {
+          phase='close'
+          await ctx.request(methods.agent.session.close,{sessionId})
+          acknowledged=true
         }
-      })
-    },{
-      denied:refuse,
-      update({sessionId,update}) {
-        switch(update.sessionUpdate) {
-          case 'agent_message_chunk':
-            if(!active || sessionId!==active || update.content.type!=='text') return refuse()
-            buffer+=update.content.text
-            if(Buffer.byteLength(buffer)>1024*1024)refuse()
-            break
-          case 'usage_update':
-            if(active && sessionId===active)currentWindow={used:update.used,size:update.size}
-            break
-          case 'agent_thought_chunk': case 'available_commands_update':
-          case 'session_info_update': case 'user_message_chunk': case 'notice':
-            break
-          case 'config_option_update': case 'current_mode_update':
-            if(active)refuse()
-            break
-          default:refuse()
-        }
-      },
+        if (!valid) throw denied()
+        phase='host'
+        return answer
+      } finally {
+        active=''
+        buffer=''
+      }
     })
   } catch {
     stop.throwIfAborted()
-    throw Error('ACP 受限执行失败，请确认代理支持无内建工具、独立会话及指定模型和档位')
+    // Labels are local constants. Never expose SDK messages, stderr or args.
+    const role=/^(?:author[1-6]?|verifier|coordinator)$/.test(task.role)?task.role:'member'
+    throw Error('ACP 受限执行失败 · '+role+' · '+phase+' · step '+step+' · '+(processPeer?.status ?? 'spawn'))
   } finally {
-    stop.removeEventListener('abort',kill)
-    child.stdin.end()
-    // Let a conforming peer shut down on EOF, without taskkill on every turn.
-    if (!stopped) await Promise.race([closed,delay(200,undefined,{ref:false})])
-    kill()
-    await closed
+    await processPeer?.close()
     const current=fs.lstatSync(cwd,{throwIfNoEntry:false})
     if(current?.isDirectory() && !current.isSymbolicLink() && current.dev===dir.dev && current.ino===dir.ino &&
         fs.realpathSync.native(cwd)===cwd)

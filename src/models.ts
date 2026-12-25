@@ -112,11 +112,8 @@ async function codex(cwd: string, cmd: Command) {
 
 // One ACP wire implementation for model discovery and execution. No client
 // file, terminal, MCP or permission capability is advertised in either use.
-type Connection = import('@agentclientprotocol/sdk').ClientContext
 type Notification = import('@agentclientprotocol/sdk').SessionNotification
-type Hello = import('@agentclientprotocol/sdk').InitializeResponse
-export async function withAcp<T>(io: Pick<Child,'stdin'|'stdout'>,
-  run:(ctx:Connection,init:Hello,methods:typeof import('@agentclientprotocol/sdk').methods)=>Promise<T>,
+export async function openAcp(io: Pick<Child,'stdin'|'stdout'>,
   hooks?: {update:(n:Notification)=>void; denied:()=>void}) {
   const { client, methods, ndJsonStream, PROTOCOL_VERSION } = await import('@agentclientprotocol/sdk')
   const stream = ndJsonStream(Writable.toWeb(io.stdin), Readable.toWeb(io.stdout) as ReadableStream<Uint8Array>)
@@ -130,14 +127,28 @@ export async function withAcp<T>(io: Pick<Child,'stdin'|'stdout'>,
       throw Error('未授权的 ACP 客户端请求')
     })
     .onNotification(methods.client.session.update,({params})=>{ hooks?.update(params) })
-  return app.connectWith(stream,async ctx=>{
-    const init = await ctx.request(methods.agent.initialize,{
+  // The host owns the lifetime of tools between ACP requests. connectWith
+  // races its entire callback against EOF, including unrelated host work.
+  const connection = app.connect(stream)
+  try {
+    const init = await connection.agent.request(methods.agent.initialize,{
       protocolVersion:PROTOCOL_VERSION,
       clientCapabilities:{},
     })
     if (init.protocolVersion !== PROTOCOL_VERSION) throw Error('ACP 协议版本不兼容')
-    return run(ctx,init,methods)
-  })
+    return {connection,init,methods}
+  } catch (err) {
+    connection.close()
+    throw err
+  }
+}
+
+async function withAcp<T>(io: Pick<Child,'stdin'|'stdout'>,
+  run:(ctx:import('@agentclientprotocol/sdk').ClientContext,init:import('@agentclientprotocol/sdk').InitializeResponse,
+    methods:typeof import('@agentclientprotocol/sdk').methods)=>Promise<T>) {
+  const {connection,init,methods}=await openAcp(io)
+  try { return await run(connection.agent,init,methods) }
+  finally { connection.close() }
 }
 
 // Only explicit, locally registered bridges can provide ACP for a text
