@@ -1,4 +1,5 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { promisify } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -9,28 +10,30 @@ import { sourcePath, sourceView } from './swarm-work.js'
 
 // Git normally inherits the invoking repository's index and object directories
 // when launched from a hook. No such paths should reach an isolated checkout.
-export function git(cwd: string, ...args: string[]) {
+const gitOptions = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false']
+const execute = promisify(execFile)
+function isolatedGit(cwd: string) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
-  const output = execFileSync(
-    'git',
-    ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
-    {
-      cwd,
-      env: {
-        ...env,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '',
-        GIT_OPTIONAL_LOCKS: '0',
-        GIT_ALLOW_PROTOCOL: 'file',
-        GIT_NO_LAZY_FETCH: '1',
-        GIT_NO_REPLACE_OBJECTS: '1',
-        GIT_TERMINAL_PROMPT: '0',
-      },
-      windowsHide: true,
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
+  return {
+    cwd,
+    env: {
+      ...env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '',
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_ALLOW_PROTOCOL: 'file',
+      GIT_NO_LAZY_FETCH: '1',
+      GIT_NO_REPLACE_OBJECTS: '1',
+      GIT_TERMINAL_PROMPT: '0',
     },
-  )
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  }
+}
+export function git(cwd: string, ...args: string[]) {
+  const output = execFileSync('git', [...gitOptions, ...args], {
+    ...isolatedGit(cwd), stdio: ['ignore','pipe','pipe'],
+  })
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(output)
 }
 
@@ -267,7 +270,7 @@ function files(root: string) {
 
 // The child index describes HEAD. Even staged edits in the parent are plain
 // working files here, so changes can be compared to a fresh copy of the same base.
-export function checkout(root: string, dest: string): void {
+export async function checkout(root: string, dest: string): Promise<void> {
   if (process.platform === 'win32' && [root, dest].some((p) => path.resolve(p).startsWith('\\\\')))
     throw Error('隔离工作区仅支持本机路径')
   const source = fs.realpathSync.native(root)
@@ -294,8 +297,8 @@ export function checkout(root: string, dest: string): void {
   git(target, 'init', '--quiet', '--template=', '--initial-branch=swarm', '--object-format=' + format)
   // Explicit file transport creates an independent pack. No shared objects,
   // remote, branch registration, checkout filters, or ref updates in the parent.
-  git(
-    target,
+  const fetch = execute('git', [
+    ...gitOptions,
     'fetch',
     '--quiet',
     '--depth=1',
@@ -305,21 +308,44 @@ export function checkout(root: string, dest: string): void {
     '--no-recurse-submodules',
     pathToFileURL(source).href,
     'HEAD',
-  )
-  git(target, 'reset', '--mixed', '--no-refresh', head)
+  ], isolatedGit(target))
+  // Fetch writes only the private object database. Copy working bytes in
+  // parallel, without checkout filters, shared links or a second index.
+  // Drain every in-flight copy and Git before either cleanup or reset.
   const seen = new Set<string>()
-  for (const name of names) {
-    if (/[:\\]/.test(name) || name.split('/').some((part) => !part || /[. ]$|^git~\d+$/i.test(part)))
-      throw Error('隔离工作区不支持路径 ' + name)
-    const from = file(source, name)
-    const stat = fs.lstatSync(from, { throwIfNoEntry: false })
-    if (!stat || stat.isDirectory()) continue
-    if (!stat.isFile()) throw Error('隔离工作区仅支持普通文件 ' + name)
-    const key = name.toLowerCase()
-    if (seen.has(key)) throw Error('隔离工作区路径大小写冲突 ' + name)
-    seen.add(key)
-    const to = file(target, name)
-    fs.mkdirSync(path.dirname(to), { recursive: true })
-    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+  const made = new Set([target])
+  const pending = names.values()
+  let failed = false
+  async function copy() {
+    while (!failed) {
+      const next = pending.next()
+      if (next.done) return
+      const name = next.value
+      if (/[:\\]/.test(name) || name.split('/').some((part) => !part || /[. ]$|^git~\d+$/i.test(part)))
+        throw Error('隔离工作区不支持路径 ' + name)
+      const from = file(source, name)
+      const stat = fs.lstatSync(from, { throwIfNoEntry: false })
+      if (!stat || stat.isDirectory()) continue
+      if (!stat.isFile()) throw Error('隔离工作区仅支持普通文件 ' + name)
+      const key = name.toLowerCase()
+      if (seen.has(key)) throw Error('隔离工作区路径大小写冲突 ' + name)
+      seen.add(key)
+      const to = file(target, name)
+      const dir = path.dirname(to)
+      if (!made.has(dir)) {
+        fs.mkdirSync(dir, { recursive: true })
+        made.add(dir)
+      }
+      await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+    }
   }
+  const tasks = [fetch, ...Array.from({length:Math.min(names.size,4)},copy)]
+  try {
+    await Promise.all(tasks)
+  } catch (error) {
+    failed = true
+    await Promise.allSettled(tasks)
+    throw error
+  }
+  git(target, 'reset', '--mixed', '--no-refresh', head)
 }

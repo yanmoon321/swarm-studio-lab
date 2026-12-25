@@ -122,7 +122,7 @@ function reviewStamp(root: string) {
   return hash.digest('hex')
 }
 
-export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string, projection?: Projection) {
+export async function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string, projection?: Projection) {
   if (!writers.size) throw Error('缺少开发成员')
   if (
     [
@@ -184,7 +184,7 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
   try {
     branch = current()
     head = branch.split(':')[0]
-    checkout(r.root, seed)
+    await checkout(r.root, seed)
     baseline = overlay(seed, head, git(seed, ...revisionArgs), git(seed, ...indexArgs), git(seed, ...fileArgs))
     for (const name of writers.keys()) {
       const dest = file(base, 'worker-' + locations.size)
@@ -226,7 +226,7 @@ export function isolate(r: Repo, batch: string, writers: Map<string, Job>, initi
     if (scan && turn > 1) {
       // Keep the failed candidate intact. Reconstruct from the same pinned
       // original, never from a previous turn's (possibly reverted) writes.
-      checkout(r.root, dest)
+      await checkout(r.root, dest)
       current(branch)
     }
     const roots = scan ? [dest] : [seed, ...locations.values()]

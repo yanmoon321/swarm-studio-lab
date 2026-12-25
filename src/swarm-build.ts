@@ -94,14 +94,14 @@ export function development(
         files: job.owns?.length ? job.owns : ['任务书限定范围'],
       }))
   const writers = new Map<string, Job>()
-  let area: ReturnType<typeof isolate> | undefined
+  let area: Awaited<ReturnType<typeof isolate>> | undefined
   let before: ReturnType<typeof capture> | undefined
   function check(j: Job, observed = taskBaselines(r)) {
     if (observed(j.task) !== j.baseline) throw Error('任务书、分支或 HEAD 已变更')
     verifyReferences(r, j, c)
     if (fs.existsSync(cancelFile(r, j.id))) throw Error('实现任务已取消')
   }
-  function reserve(team: Member[]) {
+  async function reserve(team: Member[]) {
     let approved = plans
     if (auto) {
       const selected = team.flatMap((w) => w.files ?? [])
@@ -143,7 +143,7 @@ export function development(
         writers.set(name, job)
       }
     })
-    area = isolate(r, batch, writers, before!.full, projection)
+    area = await isolate(r, batch, writers, before!.full, projection)
     return [...writers].map(([name, job]) => ({
       name,
       id: job.id,

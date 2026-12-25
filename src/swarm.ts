@@ -1254,7 +1254,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           reviewCapacity(assigned.get('verifier')!, controls.verifier.limit, limits, routes.capacity, controlled('verifier'))
         if (roleContext) indexedTeam = event.workers
         for (const m of event.workers) live.members.add(m.name)
-        const receipts = (builds?.reserve(event.workers) ?? []).map((entry) => ({
+        const receipts = (await builds?.reserve(event.workers) ?? []).map((entry) => ({
           type: 'receipt',
           ...entry,
         }))
