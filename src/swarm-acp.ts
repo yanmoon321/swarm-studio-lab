@@ -4,10 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { SessionConfigOption } from '@agentclientprotocol/sdk'
+import type { PromptRequest, SessionConfigOption } from '@agentclientprotocol/sdk'
 import { openAcp } from './models.js'
 import { stopTree } from './runtime.js'
 import { exchange, type Resource } from './swarm-exchange.js'
+import { frameDelta, frameSender, frameText } from './swarm-delta.js'
 
 type Config = SessionConfigOption[]
 const denied = () => Error('ACP 未确认工具隔离、会话、模型或推理档位')
@@ -112,11 +113,14 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
   }
   let processPeer:ReturnType<typeof launch>|undefined
   let acknowledged=false
+  let sender: ReturnType<typeof frameSender> | undefined
+  const fullText=frameText()
+  let deltaFrames=0, deltaTextBytesSaved=0
   try {
     processPeer=launch()
     let peer=await processPeer.start()
     const run=exchange(task,stop)
-    return await run.run(async frame=>{
+    const output=await run.run(async frame=>{
       // Never retry a request. Only a new frame following an acknowledged
       // close and a clean exit can start a fresh, fully attested peer.
       step++
@@ -131,6 +135,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
             fs.realpathSync.native(cwd)!==cwd || fs.readdirSync(cwd).length) throw denied()
         processPeer=launch()
         peer=await processPeer.start()
+        sender=undefined
       }
       acknowledged=false
       const {connection:{agent:ctx},init,methods}=peer
@@ -164,10 +169,19 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         active=sessionId
         buffer=''
         phase='prompt'
-        const result=await ctx.request(methods.agent.session.prompt,{
-          sessionId,prompt:[{type:'text',text:JSON.stringify(frame)}],
-        })
+        const caps=init.agentCapabilities
+        const encoded=caps?.sessionCapabilities?.close && caps._meta?.[frameDelta]===true
+          ? (sender ??= frameSender())(frame,entry._meta?.[frameDelta]) : undefined
+        const params:PromptRequest={
+          sessionId,...(encoded?.body ?? {prompt:[{type:'text' as const,text:fullText(frame)}]}),
+        }
+        const result=await ctx.request(methods.agent.session.prompt,params)
         if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
+        if (encoded?.target) {
+          if (result._meta?.[frameDelta]!==encoded.target) throw denied()
+          deltaFrames++
+          deltaTextBytesSaved+=encoded.saved
+        }
         const reported=result._meta?.[usage]
         if (reported!==undefined && (!reported||typeof reported!=='object'||Array.isArray(reported))) throw denied()
         const ratio=result._meta?.[weight]
@@ -188,6 +202,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         buffer=''
       }
     })
+    return { ...output, metrics:{...output.metrics, deltaFrames, deltaTextBytesSaved} }
   } catch {
     stop.throwIfAborted()
     // Labels are local constants. Never expose SDK messages, stderr or args.

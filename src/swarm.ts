@@ -923,6 +923,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               meter?.spawned()
             })
             stdout=response.answer
+            if(meter && response.metrics.deltaFrames) work({kind:'run',detail:
+              'ACP 增量传输 '+response.metrics.deltaFrames+' 帧，提示传输正文减少 '+response.metrics.deltaTextBytesSaved+' B'})
             const {masked,restored,elidedResponseBytes,batches,peakDeferredBytes,pressureFrames,remasked}=response.metrics
             if(masked || (meter && (peakDeferredBytes || pressureFrames))) work({kind:'run',detail:
               '折叠 '+masked+' 项，取回 '+restored+' 项，观测正文累计减少 '+elidedResponseBytes+' B' +
