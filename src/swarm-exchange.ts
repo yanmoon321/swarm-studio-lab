@@ -19,6 +19,7 @@ export type Resource = {
   tools: Capability[]
   writer?: boolean
   repair?: boolean
+  dedupe?: boolean
   protect?: readonly string[]
   sample?: Sample
   observe(row: object): void
@@ -68,7 +69,7 @@ function response(text:string) {
 }
 
 export function exchange(task:Resource, stop:AbortSignal) {
-  const memory=observations({author:!!task.writer,repair:task.repair,protect:task.protect})
+  const memory=observations({author:!!task.writer,repair:task.repair,protect:task.protect,dedupe:task.dedupe})
   const tools = new Map(task.tools.map(t=>[t.name,t]))
   if (tools.size !== task.tools.length || tools.has('read_observation')) throw Error('重复的受限工具')
   if (memory.recall) tools.set('read_observation',{

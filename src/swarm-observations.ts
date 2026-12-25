@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 
 // Short-lived host-managed exchanges. Never rewrite Codex or another
@@ -47,14 +48,17 @@ function eligible(call: Action, result: string, protectedPaths: ReadonlySet<stri
 const maxDeferredBytes = 64 * 1024
 type Hint = { usage?: Record<string, number>; window?: { used: number; size: number }; readWeight?: number }
 
-// Always send the newest result intact. Never trim public contracts,
+// Always keep a full copy of the newest result. Never trim public contracts,
 // human/board messages, open diagnostics, candidate review or replay.
 // A recall returns the exact original observation, not a new check.
-export function observations(options: { author: boolean; protect?: readonly string[]; repair?: boolean }) {
+export function observations(options: { author: boolean; protect?: readonly string[]; repair?: boolean; dedupe?: boolean }) {
   const keep = new Set(options.protect)
-  const history: (Exchange & { short?: string; wire: number; net: number })[] = []
+  const history: (Exchange & { short?: string; wire: number; net: number; group?: number })[] = []
   const hidden = new Set<number>()
   const masks = options.author && !options.repair
+  const dedupe = masks && options.dedupe
+  let references = 0,
+    referenceBytes = 0
   let bytes = 0,
     saved = 0,
     restored = 0
@@ -133,7 +137,21 @@ export function observations(options: { author: boolean; protect?: readonly stri
       const original = parsed.tool === 'read_observation' && typeof index === 'number' && hidden.has(index)
         ? history[index - 1] : undefined
       let short = original?.observation === result ? original.short : undefined
+      let group: number | undefined
       if (masks && eligible(parsed, result, keep)) {
+        // Only canonical, self-contained successful tools. A reuse call
+        // could name a different saved script. A recall must return text.
+        if (
+          dedupe &&
+          Object.keys(parsed.input).length === 1 &&
+          (parsed.tool === 'read_source' || typeof parsed.input.script === 'string') &&
+          JSON.stringify(JSON.parse(result)) === result
+        ) {
+          const equal = history.find(
+            (row) => row.group !== undefined && row.observation === result && isDeepStrictEqual(row.action, parsed),
+          )
+          group = equal?.group ?? id
+        }
         short = JSON.stringify({
           observation: id,
           bytes: size,
@@ -152,7 +170,7 @@ export function observations(options: { author: boolean; protect?: readonly stri
           : wire
             ? wire - Buffer.byteLength(JSON.stringify({ ...entry, observation: short }))
             : size
-      history.push({ ...entry, short, wire, net })
+      history.push({ ...entry, short, wire, net, group })
     },
     view(): Exchange[] {
       // Compare the accumulated price of carrying old results with one
@@ -183,10 +201,28 @@ export function observations(options: { author: boolean; protect?: readonly stri
           } else peakDeferredBytes = Math.max(peakDeferredBytes, pending)
         }
       }
-      return history.map(({ action, observation, short }, i) => {
-        if (short !== undefined && hidden.has(i + 1)) {
+      // Project only after normal masking. Never change an older row
+      // because a duplicate arrived. Keep one direct target per visibility
+      // class, so a live result can never point at a hidden handle.
+      const visible = dedupe ? new Map<number, number>() : undefined
+      return history.map(({ action, observation, short, group }, i) => {
+        const folded = short !== undefined && hidden.has(i + 1)
+        if (folded) {
           if (fresh) saved += Buffer.byteLength(observation) - Buffer.byteLength(short)
           observation = short
+        }
+        if (group !== undefined && visible) {
+          const key = folded ? -group : group
+          const prior = visible.get(key)
+          if (prior === undefined) visible.set(key, i)
+          else {
+            const ref = JSON.stringify({ sameAs: 'history[' + prior + '].observation', status: 'ok' })
+            if (fresh) {
+              references++
+              referenceBytes += Buffer.byteLength(JSON.stringify(observation)) - Buffer.byteLength(JSON.stringify(ref))
+            }
+            observation = ref
+          }
         }
         return { action: structuredClone(action), observation }
       })
@@ -206,6 +242,7 @@ export function observations(options: { author: boolean; protect?: readonly stri
         peakDeferredBytes,
         pressureFrames,
         remasked,
+        ...(dedupe ? { references, referenceBytes } : {}),
       }
     },
     clear() {
@@ -214,6 +251,7 @@ export function observations(options: { author: boolean; protect?: readonly stri
       bytes = saved = restored = batches = peakDeferredBytes = 0
       warm = interrupted = sawHistory = pressure = false
       remasked = pressureFrames = 0
+      references = referenceBytes = 0
       opening = undefined
       previousWindow = undefined
       deferredCost = projected = 0

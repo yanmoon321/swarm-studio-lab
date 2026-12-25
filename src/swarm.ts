@@ -164,7 +164,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--draft-checks] [--prepared-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -196,6 +196,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       'interface-delta': { type: 'boolean' },
       prefetch: { type: 'boolean' },
       'prefetch-references': { type: 'boolean' },
+      'dedupe-observations': { type: 'boolean' },
       'repo-map': { type: 'boolean' },
       writers: { type: 'string' },
       scope: { type: 'string', multiple: true },
@@ -277,6 +278,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const opening = (mapped || v.prefetch) && delegate && v.write && !linked && !recovery && context
   if (mapped && !opening) throw Error('--repo-map 需要 delegate --write --context-file')
   const isolated = v['isolated-tools']
+  if (v['dedupe-observations'] && isolated !== 'all')
+    throw Error('--dedupe-observations 需要 --isolated-tools all')
   if (v['prefetch-references'] && (isolated !== 'all' || !mapped || !ordinary || recovery))
     throw Error('--prefetch-references 需要独立开发副本、--repo-map 和 --isolated-tools all')
   if (isolated !== undefined && ((isolated !== 'review' && isolated !== 'all') || !v.probe || !sandboxed ||
@@ -914,6 +917,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
             sample:meter?.sample,
             observe:row => receive!(JSON.stringify(row) + '\n'),
             writer:!!job,repair:!!repair || !!recovery || !!job && job.attempts !== 1,
+            dedupe:!!acp && !!v['dedupe-observations'],
             protect:[...(context ? [context.name]:[]),...(adapters?.files ?? []),
               ...(contracts?.examples.map(e=>e.module) ?? [])],
           }
@@ -923,6 +927,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               meter?.spawned()
             })
             stdout=response.answer
+            if(meter && response.metrics.references) work({kind:'run',detail:
+              'ACP 重复观测累计引用 '+response.metrics.references+' 次，模型输入正文减少 '+response.metrics.referenceBytes+' B'})
             if(meter && response.metrics.deltaFrames) work({kind:'run',detail:
               'ACP 增量传输 '+response.metrics.deltaFrames+' 帧，提示传输正文减少 '+response.metrics.deltaTextBytesSaved+' B'})
             const {masked,restored,elidedResponseBytes,batches,peakDeferredBytes,pressureFrames,remasked}=response.metrics
