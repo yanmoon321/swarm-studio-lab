@@ -105,6 +105,7 @@ fn cohort(
         board_cursor: true,
         publish_guard: false,
         role_context: Vec::new(),
+        compact_agy_writers: false,
         preparing_review: None,
         recovery: None,
         applied: Default::default(),

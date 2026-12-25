@@ -283,6 +283,7 @@ struct Swarm {
     publish_guard: bool,
     // Only these built-in transports opted into role-specific rendering.
     role_context: Vec<String>,
+    compact_agy_writers: bool,
     preparing_review: Option<usize>,
     board: Vec<Value>,
     calls: Vec<Option<String>>,
@@ -394,15 +395,18 @@ impl Swarm {
         } else {
             format!("共享消息板按时间顺序如下。\n{}", json!(self.board))
         };
-        let compact = self.develop
+        let route = self.routes.get(name).ok_or("缺少平台分配")?;
+        let can_tailor = self.develop
             && self.board_cursor
             && self.recovery.is_none()
-            && !self.extra.contains(name)
-            && self
-                .routes
-                .get(name)
-                .is_some_and(|route| self.role_context.contains(&route.provider));
-        let tailored = if compact {
+            && !self.extra.contains(name);
+        let tailored = if can_tailor
+            && self.compact_agy_writers
+            && route.provider == "agy"
+            && self.writers.contains(name)
+        {
+            Some(role_prompt::agy_writer(name))
+        } else if can_tailor && self.role_context.contains(&route.provider) {
             role_prompt::prompt(name, self.writers.contains(name), merged, acceptance)
         } else {
             None
@@ -416,7 +420,6 @@ impl Swarm {
         } else {
             prompt
         };
-        let route = self.routes.get(name).ok_or("缺少平台分配")?;
         self.session.record(Activity::Active {
             id,
             name: name.into(),

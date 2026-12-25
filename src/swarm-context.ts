@@ -124,7 +124,8 @@ export function developerInbox(name: string, delivery?: Delivery) {
 
 // The daemon's call frame pins a prefix of the sequenced stream. Never
 // slice a prompt by guessing where untrusted Markdown or JSON ends.
-export function turnBoard(posts: Post[], size: number | undefined, previous = 0, compact = false) {
+export function turnBoard(posts: Post[], size: number | undefined, previous = 0, compact = false,
+  channel: 'live' | 'receipt' = 'live') {
   if (size === undefined) return '' // legacy daemon embeds its own board
   if (!Number.isSafeInteger(size) || size <= 0 || size > posts.length ||
       !Number.isSafeInteger(previous) || previous < 0 || previous > size)
@@ -137,8 +138,10 @@ export function turnBoard(posts: Post[], size: number | undefined, previous = 0,
     const table = JSON.stringify(postTable(subset))
     if (table.length < body.length) body = table
   }
-  return (previous ? '同一分工续接。以下为上次读取后的消息，已处理的勿重复。上下文不足时先用 swarm_read(full=true) 核对目标、分工与约束。' : '共享消息板') +
-    '\n' + body
+  const heading = !previous ? '共享消息板' : channel === 'receipt'
+    ? '同一分工续接。以下为新增消息，勿重复处理。缺目标、分工或约束时用回执报受阻。'
+    : '同一分工续接。以下为上次读取后的消息，已处理的勿重复。上下文不足时先用 swarm_read(full=true) 核对目标、分工与约束。'
+  return heading + '\n' + body
 }
 
 // Only project the daemon's *initial*, generated assignments to other

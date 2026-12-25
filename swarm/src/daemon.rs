@@ -64,6 +64,8 @@ struct Hello {
     publish_guard: bool,
     #[serde(default)]
     role_context: Vec<String>,
+    #[serde(default)]
+    compact_agy_writers: bool,
     root: Option<String>,
     recovery: Option<Recovery>,
     token: String,
@@ -89,6 +91,7 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
         board_cursor,
         publish_guard,
         role_context,
+        compact_agy_writers,
         token: given,
         root,
         recovery,
@@ -136,6 +139,7 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
         board_cursor,
         publish_guard,
         role_context,
+        compact_agy_writers,
         preparing_review: None,
         recovery,
         applied: Default::default(),

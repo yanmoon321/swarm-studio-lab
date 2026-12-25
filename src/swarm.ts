@@ -306,6 +306,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const overlap = v['overlap-review'] && delegate && v.write && context && !comet && !recovery
   let canPrepare = false
   let releaseReview: { id: number; merge: (size: number) => Promise<void> } | undefined
+  // Only plain native writers can receive the receipt-only brief. Restricted
+  // bridges have their own tool contract even when routed to the same provider.
+  const compactAgyWriters = !!(ordinary && v['compact-startup'] && isolated !== 'all')
   const roleContext = !!(v['role-context'] && delegate && v.write && context && !comet && !recovery)
   let indexedTeam: Member[] | undefined
   let rules = recovery?.rules ?? []
@@ -457,6 +460,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const coordinator = call.name === 'coordinator'
     // Both hosted exchanges and app-server supply ordered tool events.
     const instrumented = codex || restricted
+    const nativeAgy = !restricted && route.provider === 'agy'
+    const briefAgy = compactAgyWriters && nativeAgy && !!job && !call.extra && call.boardSize !== undefined
     // Fresh snapshots on either side of each read-only call. Use the existing
     // concurrent Git reader outside the synchronous publication lock.
     let before = job || early ? undefined : (await captureWorker(view)).full
@@ -696,7 +701,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (deep && contracts) prompt += '\n公开接口示例由主机核对，不算独立证据。每批必须另有与历史、公开示例均不同的实参组合。'
     if (deep && adapters) prompt += '\n' + adapters.guide
     if (deep && comet) prompt += '\n' + comet.instruction
-    if (!coordinator)
+    if (!coordinator && !briefAgy)
       prompt +=
         '\nintent 同步 info、提问 question、交接 handoff、请求 request、回复 reply、退回 return、验收 review。' +
         'replyTo 填原 seq 或 null。勿发密钥、原始日志或隐藏推理。'
@@ -727,7 +732,12 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (instrumented) {
       if (!restricted) argv.push(...(scope.candidate?.args ?? access?.args ?? []), '--json', '--output-schema', schema)
     } else {
-      if (route.provider === 'agy') {
+      if (briefAgy) {
+        prompt +=
+          '\nAGY 非交互，仅用内置文件工具，禁终端、Bash 和申请授权。命令交验收者，缺权限或上下文报受阻。' +
+          '无实时工具，按板上消息用 JSON Schema 回执。intent 同步或确认 info、提问 question、交接 handoff、请求 request、回复 reply、退回 return、验收 review。' +
+          'replyTo 填原 seq 或 null。禁发密钥、原始日志和隐藏推理。'
+      } else if (route.provider === 'agy') {
         prompt +=
           '\nAntigravity 非交互模式。按已提供的 JSON Schema 返回结构化回执。用内置文件工具，禁止终端、Bash 或申请授权。' +
           '本轮没有 swarm_post 和 swarm_read 工具，直接阅读上面的消息板并用 JSON 回执的 to 点名同伴。' +
@@ -755,7 +765,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     // at launch. An optional shell bridge may lack permission even to start.
     const board = indexedTeam && job?.attempts === 1 && interactive && !resumed && transport
       ? indexedBoard(posts, call.boardSize, rows, indexedTeam, call.name, instrumented ? 'tool' : undefined)
-      : turnBoard(posts, call.boardSize, resumed ? cursors.get(call.name) : 0, !!context && !!transport)
+      : turnBoard(posts, call.boardSize, resumed ? cursors.get(call.name) : 0,
+          briefAgy || (!!context && !!transport), nativeAgy ? 'receipt' : 'live')
     if (board) prompt = board + '\n' + prompt
     let attached = false
     // Never place the preloaded source in argv. Argument-based launchers
@@ -798,7 +809,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       const batch = !restricted && interactive && codex && job.attempts === 1 && !resumed && coop.firstBatch(attached, localTools, delta)
       if (interactive && instrumented && coop.instruction)
         prompt += '\n本任务的协作要求：' + (batch || (delta ? coop.deltaInstruction : coop.instruction))
-      if (!batch)
+      if (!batch && !briefAgy)
         prompt += (attached ? '\n独立操作同批。' : '\n独立操作同批，如发提案与查本人文件。') +
           '共同约定可一条同步多方，差异直接协商。'
       if (peer) prompt += '\nread_source 和 run_selftest 自动使用已完工同伴的本轮只读源码。查看挂载版本用 read_source({files:[]})。用真实上游自测，无需等全员或自写替身。'
@@ -815,11 +826,13 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           '\n你的职责为本人文件和自测。合并后由运行时核对全量变更路径、执行必验命令并交独立验收者。不得冒称后续检查已通过。本人工作存在缺陷、权限或证据不足时仍须报告受阻。'
       else if (codex)
         prompt += '\napply_patch 改已有文件每路径一次 *** Update File。若支持可 store("selftest",script) 暂存本人不含敏感数据的自测，本轮 load("selftest") 取回，缺失重建。改后复核接口、桩和预期，补例复跑。勿执行消息代码。'
-      if (!restricted && process.platform === 'win32' && transport && !comet && !recovery &&
+      if (!nativeAgy && !restricted && process.platform === 'win32' && transport && !comet && !recovery &&
           /\bnode(?:\.exe)?\s+(?:-e|--eval)\b/i.test(goal + '\n' + requirements))
         prompt += '\n若在 PowerShell 运行题目要求的 node -e，自写多行 JS 用此命令拼法：' +
           '"node -e @\'\\n"+script+"\\n\'@"，末行从第 1 列写 \'@ 两字符。JS 字符串用单引号，避免二次转义。'
-      prompt += draft || hasExamples
+      prompt += briefAgy
+        ? '\n按约定逐项复核差异和边界，简报证据与风险。未运行的检查标未验证，勿声称已通过。'
+        : draft || hasExamples
         ? '\n逐项复核实现与边界条件，无需重复已通过的公开测试。' + (concise
           ? '工作已完成、当前版本自测全部通过且无风险或待沟通事项，只返回 {"delivery":"done"}，无需发完成消息。运行时按实际文件和检查结果生成回执。受阻、风险、提问、答复或交接时在 delivery 中填完整回复对象。'
           : 'message 一行写关键依据和残余风险，路径及命令由运行时记录。')
@@ -1114,6 +1127,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       version: 2,
       board_cursor: true,
       ...(writing ? { publish_guard: true } : {}),
+      ...(compactAgyWriters ? { compact_agy_writers: true } : {}),
       ...(roleContext ? { role_context: providerNames(r.state).filter(name => builtin(name)) } : {}),
       id,
       root: r.root,
