@@ -149,6 +149,14 @@ agent-workflow delegate "按 SPEC.md 完成实现，运行 tsc --noEmit 和 vite
 - 同时提供 `--scope` 和 `--context-file` 时，预设使用全员受限工具、源码映射、参考预读、独立沙箱、重叠验收、预备反例和精简实测依据。按授权文件推断 Node 或 Python，混合语言需指定 `--probe`。需要受限通道支持的明确角色模型和档位，能力不足或源码快照校验失败时停止。运行记录中的 `fast` 事件说明选定通道，实际直派和重叠仍受任务与容量限制。
 - 依赖共享、契约和额外只读入口分别需要显式 `--node-deps`、`--typed-contracts`、`--probe-entry`。有 Node 依赖且未启用契约时预设会申请写后检查。不会根据需求文字扩展授权、切换订阅或自动续接会话。
 
+多人 Python 服务可显式指定作者人数和契约。下面的示例假定需求文件包含四个模块的公开接口，另有一个已跟踪的只读入口 `app.py`。按实际项目替换文件和入口，`--probe-entry` 不给作者增加写权限。
+
+```sh
+agent-workflow delegate "按 SPEC.md 完成四个统计模块，运行 python3 -m unittest" --write --preset fast --writers 4 --typed-contracts --context-file SPEC.md --scope analytics/capacity.py --scope analytics/incidents.py --scope analytics/latency.py --scope analytics/traffic.py --probe-entry "app.py#handle:tuple" --json
+```
+
+用 `--json` 核对执行结果。出现 `fast · 受限工具` 只说明已选择通道。出现 `已按授权范围直派` 才表示本次跳过规划模型。验收回执里可分别核对必验命令退出码、独立样本数和每条约束的依据。出现 `独立断言 #` 表示该条方法来自宿主实测。发布意图出现后，仍要核对最终状态为 `done`。
+
 ### 检查与验收选项
 
 在 `--isolated-tools all` 下还可启用以下检查与验收选项。
