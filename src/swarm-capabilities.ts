@@ -313,6 +313,17 @@ export function capabilities(g: Grants) {
   const initial = new Map(retrieve([...granted]))
   let testing = false
   let savedChecks = false
+  const source = string.min(1).max(32768)
+  let lastScript: string | undefined
+  function selectScript(script?: string, reuse?: boolean) {
+    if (!reuse) return script
+    if (lastScript === undefined || script !== undefined)
+      throw Error('须先执行自测，复跑时不再提供脚本')
+    return lastScript
+  }
+  // The draft runner already starts after each edit and overlaps decoding.
+  // Keep its separate collection protocol and tool definitions intact.
+  const inline = g.draft ? {} : { script: source.optional(), reuse: z.boolean().optional() }
   const extra = g.prepareChecks ? {checks:variants.optional()} : {}
   const tip = g.prepareChecks
     ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result.'
@@ -321,8 +332,10 @@ export function capabilities(g: Grants) {
   tools.push(
     capability(
       'edit_source',
-      'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.' + tip,
-      z.strictObject({ edits: z.array(change).min(1).max(12), ...extra }),
+      (g.draft
+        ? 'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.'
+        : 'Batch assigned files once each. Replace unique before or write whole file. Optional run_selftest script or reuse:true runs after success.') + tip,
+      z.strictObject({ edits: z.array(change).min(1).max(12), ...extra, ...inline }),
       async (input, signal) => {
         const { edits } = input
         const checks = 'checks' in input ? input.checks : undefined
@@ -330,6 +343,10 @@ export function capabilities(g: Grants) {
         const names = edits.map((e) => e.file)
         if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
           throw Error('越界或重复修改')
+        const script = selectScript(
+          'script' in input && typeof input.script === 'string' ? input.script : undefined,
+          'reuse' in input && input.reuse === true,
+        )
         const install = checks === undefined ? undefined : g.prepareChecks!(checks)
         const pending = []
         for (const { file: name, before, text } of edits) {
@@ -364,7 +381,8 @@ export function capabilities(g: Grants) {
           install()
           savedChecks = true
         }
-        if (savedChecks) return JSON.stringify({ applied:true, files:names, ...await selftest(signal) })
+        if (savedChecks || script !== undefined)
+          return JSON.stringify({ applied:true, files:names, ...await selftest(signal,script) })
         if (!g.draft) return JSON.stringify({ applied: true, files: names })
         testing = true
         try {
@@ -377,28 +395,26 @@ export function capabilities(g: Grants) {
   // Never execute submitted text on the host, or expose .git, private
   // orchestration files or ignored content through a developer test.
   const python = g.language === 'python'
-  const source = string.min(1).max(32768)
-  let lastScript: string | undefined
   tools.push(
     capability(
       'run_selftest',
       (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
-        ' script on the selected source snapshot only. Offline, read-only, no installed packages, use relative paths under the current directory. This does not replace independent checks.' +
-        ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.' +
+        (g.draft
+          ? ' script on the selected source snapshot only. Offline, read-only, no installed packages, use relative paths under the current directory. This does not replace independent checks.' +
+            ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.'
+          : ' on current selected files. Offline, read-only, relative paths, no packages. Independent checks still required. script or reuse:true (optional unique before/after replacement).') +
         (g.examples ? ' Pass {} to run typed examples for your assigned modules.' : '') +
         (g.prepareChecks ? ' Reruns saved edit_source checks. Supply checks to correct expectations in order or append tests.' : '') +
         (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),
       z.strictObject({ script: source.optional(), reuse: z.boolean().optional(),
         before: source.optional(), after: string.max(32768).optional(), ...extra }),
       async (input, signal) => {
-        let { script } = input
         const { reuse, before, after } = input
         const checks = 'checks' in input ? input.checks : undefined
         if (testing) throw Error('同一作者不能并发执行两个自测')
-        if (reuse) {
-          if (!lastScript || script !== undefined || (before === undefined) !== (after === undefined))
-            throw Error('须先执行自测，再原样复跑或指定一组替换')
-          script = lastScript
+        let script = selectScript(input.script, reuse)
+        if (reuse && script !== undefined) {
+          if ((before === undefined) !== (after === undefined)) throw Error('须指定一组替换')
           if (before !== undefined) {
             const at = script.indexOf(before)
             if (at < 0 || at !== script.lastIndexOf(before))

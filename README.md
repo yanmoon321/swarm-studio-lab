@@ -161,7 +161,19 @@ Gemini、OpenCode、Copilot、Qwen 已预设 ACP 启动参数。实际客户端�
 
 - `base` 从 1 开始，按需求文档顺序只数本人负责的示例。`args` 从位置参数列表起算，`expect` 从返回值起算。两者都用 JSON Pointer 替换已有值，空路径 `""` 表示整体替换。省略的预期字段仍逐项核对。只允许类型匹配、输入不同的 1–16 例，展开后最多 32 KiB。
 - 写入后，公开示例和补测在同一快照的两个只读无网沙箱中分别执行。看 `examples.passed` 判断整组是否通过，`publicPassed` 和 `supplemental` 分别给出两部分结果。当前作者回合再次编辑自动复跑，`run_selftest({checks})` 可按原顺序更正预期或追加用例，不能删除或替换已登记的输入。补测不计入独立验收。
-- 无法用示例变体表达的场景继续使用 `run_selftest({script})`。已有补测随脚本复跑。
+- 复杂场景可随编辑附带脚本。已登记的补测随脚本复跑。
+
+### 减少受限作者的工具往返
+
+没有启用写后草稿检查时，作者可以把原本交给 `run_selftest` 的完整脚本放进 `edit_source`。例如，修改 Python 函数并立即检查一个边界值时，可以发送下面的工具参数。
+
+```json
+{"edits":[{"file":"scale.py","before":"return x","text":"return x + 1"}],"script":"from scale import calculate\nassert calculate(-1) == 0"}
+```
+
+仅在整批编辑成功后运行脚本。先看 `applied` 确认写入，再核对 `code` 和适用的 `examples.passed`。脚本失败会保留本次编辑供修复。修复时可用 `reuse:true` 代替 `script`，在最新只读快照上重新执行本作者本轮上一次脚本。两者不能同时提供。若要先核对差异或更正断言，仍可单独使用 `run_selftest`。独立验收和失败重放照常执行。
+
+在 `--repo-map --isolated-tools all` 的独立开发流程中，可加 `--prefetch-references`。仅在共享需求明确列出每位作者都要看的参考文件时开启。首轮从已选源码中按项目相对路径精确匹配，排除全部 `--scope` 文件。只有副本和干净快照一致且整组 JSON 不超过 3 KiB 时才附带全文，未附带的文件仍按权限使用 `read_source`。预读不会给独立验收签发读取凭据。
 
 同时开启 `--prepared-review` 且验收者能提前开始时，先用 `derive_cases` 在空的只读无网沙箱定义 `cases` 数组（Python 脚本或 Node ESM），直接按输入计算预期。此时没有候选源码或项目依赖。首次生成有效数据即冻结，收取合并候选后另调 `swarm_assert({})` 才实际执行。数据准备不算验收证据。失败前缀不能用新预期覆盖。
 

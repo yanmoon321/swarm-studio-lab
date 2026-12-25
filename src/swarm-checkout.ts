@@ -77,6 +77,22 @@ function bootstrap(cwd: string, roots: ('.agents' | '.claude')[]) {
   return checked.sort(([a],[b]) => a < b ? -1 : a === b ? 0 : 1)
 }
 
+function mentionedPaths(text: string) {
+  return new Set(text.match(/[\p{L}\p{N}_./-]+\.[A-Za-z0-9]+/gu)?.map(p => p.replace(/^\.\//,'')))
+}
+
+// Only exact, read-only project paths already selected by the clean map.
+// Never attach mutable peer files or issue read evidence for the verifier.
+export function authorReferences(root: string, plan: { files: string[]; view: string },
+  writable: readonly string[], document: string) {
+  const paths = mentionedPaths(document)
+  const names = plan.files.filter(n => paths.has(n) && !writable.includes(n))
+  const current = sourceView(root, names, 3072)
+  if (!current) return
+  const baseline = new Map<string,string>(JSON.parse(plan.view))
+  return current === sourceView('', names, 3072, baseline) ? current : undefined
+}
+
 // In a nested tree select a bounded set from the *tracked* index only.
 // A path match influences context, never write scope. A large project with
 // no unambiguous file references falls back to interactive discovery.
@@ -98,7 +114,7 @@ function mappedView(cwd: string, document: string, hints: string, merged: boolea
     }
   }
   if (!tracked.has(document.toLowerCase()) || !names.length) return
-  const paths = new Set(hints.match(/[\p{L}\p{N}_./-]+\.[A-Za-z0-9]+/gu)?.map(p => p.replace(/^\.\//,'')))
+  const paths = mentionedPaths(hints)
   const mentioned = names.filter(n => {
     const base = path.posix.basename(n)
     return paths.has(n) || (counts.get(base) === 1 && paths.has(base))
