@@ -47,7 +47,7 @@ function eligible(call: Action, result: string, protectedPaths: ReadonlySet<stri
 const maxDeferredBytes = 64 * 1024
 type Hint = { usage?: Record<string, number>; window?: { used: number; size: number }; readWeight?: number }
 
-// Keep at least two subsequent requests in full. Never trim public contracts,
+// Always send the newest result intact. Never trim public contracts,
 // human/board messages, open diagnostics, candidate review or replay.
 // A recall returns the exact original observation, not a new check.
 export function observations(options: { author: boolean; protect?: readonly string[]; repair?: boolean }) {
@@ -58,7 +58,8 @@ export function observations(options: { author: boolean; protect?: readonly stri
   let bytes = 0,
     saved = 0,
     restored = 0
-  let opening: number | undefined, previousWindow: number | undefined
+  let opening: number | undefined, previousWindow: Hint['window']
+  let pressure = false, pressureFrames = 0, remasked = 0
   let warm = false,
     batches = 0,
     peakDeferredBytes = 0
@@ -94,12 +95,25 @@ export function observations(options: { author: boolean; protect?: readonly stri
       Number.isSafeInteger(window.used) &&
       Number.isSafeInteger(window.size) &&
       window.used >= 0 &&
-      window.size > 0
+      window.size > 0 &&
+      window.used <= window.size
     ) {
-      const growth = window.used - (previousWindow ?? window.used)
-      if (window.size - window.used <= Math.max(window.size / 8, growth)) warm = false
-      previousWindow = window.used
-    } else previousWindow = undefined
+      // Compare adjacent samples from the same capacity. Enter early only
+      // when another observed increase would exhaust the last quarter.
+      // Hysteresis prevents bouncing across the one-eighth boundary.
+      const { used, size } = window
+      const remaining = size - used
+      const previous = previousWindow?.size === size ? previousWindow : undefined
+      const growth = previous ? used - previous.used : 0
+      pressure = masks && (remaining <= size / 8 ||
+        (remaining < size / 4 && !!previous && (pressure || growth >= remaining)))
+      if (pressure || growth >= remaining) warm = false
+      previousWindow = { used, size }
+    } else {
+      previousWindow = undefined
+      pressure = false
+      if (window) warm = false
+    }
   }
   return {
     get recall() {
@@ -113,17 +127,22 @@ export function observations(options: { author: boolean; protect?: readonly stri
       if (history.length >= 128 || size > 384 * 1024 || cost + bytes > 8 * 1024 * 1024)
         throw Error('受限执行超出本轮交互预算')
       bytes += cost
-      const short =
-        masks && eligible(parsed, result, keep)
-          ? JSON.stringify({
-              observation: id,
-              bytes: size,
-              tool: parsed.tool,
-              status: 'ok',
-              recall: 'read_observation',
-              sha256: createHash('sha256').update(result).digest('hex'),
-            })
-          : undefined
+      // A successful recall is another copy of an approved result. Reuse
+      // the original handle only on exact equality, never build a handle chain.
+      const index = parsed.input.index
+      const original = parsed.tool === 'read_observation' && typeof index === 'number' && hidden.has(index)
+        ? history[index - 1] : undefined
+      let short = original?.observation === result ? original.short : undefined
+      if (masks && eligible(parsed, result, keep)) {
+        short = JSON.stringify({
+          observation: id,
+          bytes: size,
+          tool: parsed.tool,
+          status: 'ok',
+          recall: 'read_observation',
+          sha256: createHash('sha256').update(result).digest('hex'),
+        })
+      }
       update(hint)
       const entry = { action: structuredClone(parsed), observation: result }
       const wire = masks && readWeight < 1 ? Buffer.byteLength(JSON.stringify(entry)) : 0
@@ -138,13 +157,16 @@ export function observations(options: { author: boolean; protect?: readonly stri
     view(): Exchange[] {
       // Compare the accumulated price of carrying old results with one
       // prefix rebuild. Only the previous frame can have been cached.
-      if (projected !== history.length) {
+      const fresh = projected !== history.length
+      if (fresh) {
         projected = history.length
+        if (pressure) pressureFrames++
+        const boundary = history.length - (pressure ? 1 : 2)
         let pending = 0,
           suffix = 0
         for (let i = 0; i < history.length - 1; i++) {
           const row = history[i]
-          if (i < history.length - 2 && !hidden.has(i + 1)) pending += row.net
+          if (i < boundary && !hidden.has(i + 1)) pending += row.net
           if (pending) suffix += row.wire
         }
         if (pending) {
@@ -153,13 +175,17 @@ export function observations(options: { author: boolean; protect?: readonly stri
           if (!warm || deferredCost >= rebuildCost || pending >= maxDeferredBytes) {
             batches++
             deferredCost = 0
-            for (let i = 0; i < history.length - 2; i++) if (history[i].short !== undefined) hidden.add(i + 1)
+            for (let i = 0; i < boundary; i++) {
+              if (history[i].short === undefined || hidden.has(i + 1)) continue
+              if (history[i].action.tool === 'read_observation') remasked++
+              hidden.add(i + 1)
+            }
           } else peakDeferredBytes = Math.max(peakDeferredBytes, pending)
         }
       }
       return history.map(({ action, observation, short }, i) => {
         if (short !== undefined && hidden.has(i + 1)) {
-          saved += Buffer.byteLength(observation) - Buffer.byteLength(short)
+          if (fresh) saved += Buffer.byteLength(observation) - Buffer.byteLength(short)
           observation = short
         }
         return { action: structuredClone(action), observation }
@@ -178,14 +204,18 @@ export function observations(options: { author: boolean; protect?: readonly stri
         elidedResponseBytes: saved,
         batches,
         peakDeferredBytes,
+        pressureFrames,
+        remasked,
       }
     },
     clear() {
       history.length = 0
       hidden.clear()
       bytes = saved = restored = batches = peakDeferredBytes = 0
-      warm = interrupted = sawHistory = false
-      opening = previousWindow = undefined
+      warm = interrupted = sawHistory = pressure = false
+      remasked = pressureFrames = 0
+      opening = undefined
+      previousWindow = undefined
       deferredCost = projected = 0
       readWeight = 1
     },

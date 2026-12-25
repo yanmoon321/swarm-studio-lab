@@ -899,10 +899,12 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               meter?.spawned()
             })
             stdout=response.answer
-            const {masked,restored,elidedResponseBytes,batches,peakDeferredBytes}=response.metrics
-            if(masked || (meter && peakDeferredBytes)) work({kind:'run',detail:
+            const {masked,restored,elidedResponseBytes,batches,peakDeferredBytes,pressureFrames,remasked}=response.metrics
+            if(masked || (meter && (peakDeferredBytes || pressureFrames))) work({kind:'run',detail:
               '折叠 '+masked+' 项，取回 '+restored+' 项，观测正文累计减少 '+elidedResponseBytes+' B' +
-              (meter ? '，折叠 '+batches+' 批，暂留峰值 '+peakDeferredBytes+' B' : '')})
+              (meter ? '，折叠 '+batches+' 批，暂留峰值 '+peakDeferredBytes+' B' : '') +
+              (meter && pressureFrames ? '，窗口紧张 '+pressureFrames+' 步' : '') +
+              (meter && remasked ? '，再次折叠取回内容 '+remasked+' 项' : '')})
           } else {
             let server = servers.get(effort)
             if (!server) {
