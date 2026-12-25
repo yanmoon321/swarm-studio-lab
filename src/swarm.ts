@@ -21,7 +21,8 @@ import { collaborationEvidence, exactIntegerTag, impactBrief, integerTargets, ne
 import { briefPost, developerInbox, indexedBoard, readCursor, readReceipts, sharedContext, turnBoard } from './swarm-context.js'
 import { writerSessions } from './swarm-session.js'
 import { callMetrics } from './swarm-metrics.js'
-import { agyIncrement, agyReport } from './swarm-usage.js'
+import { agyReport } from './swarm-usage.js'
+import { agyTurnMetrics } from './swarm-agy-metrics.js'
 import type { Entry } from '../web/protocol.js'
 import { constraints } from './swarm-contract.js'
 import { recoverRoot } from './swarm-isolation.js'
@@ -268,6 +269,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     throw Error('缺少适用于本机操作系统的 Swarm 引擎，在源码目录运行 npm run build:swarm')
   const id = recovery?.id ?? randomUUID()
   const sessions = writerSessions(id, !!v['reuse-session'], !!v['reuse-agy-session'])
+  const measureAgy = v.metrics ? agyTurnMetrics() : undefined
   const cursors = new Map<string, number>()
   const context = v['context-file'] === undefined ? recovery?.context : sharedContext(r.root, v['context-file'])
   const mapped = !!v['repo-map']
@@ -984,17 +986,19 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       scope.candidate?.close()
       native?.assertIdle()
       const agy = !restricted && route.provider === 'agy'
+      let agyContinuation
       if (agy && (meter || session)) {
         const report = agyReport(stdout)
         if (code === 0) session?.observeAgy(report)
         if (report && (!resumed || session?.agyPrevious?.id === report.id)) {
-          const usage = agyIncrement(report, session?.agyPrevious)
-          if (usage) meter?.envelope(usage)
+          const measured = measureAgy?.(report, session?.agyPrevious)
+          if (measured) meter?.envelope(measured.usage)
+          if (code === 0) agyContinuation = measured?.agyContinuation
         }
       }
       if (meter) work({ kind: 'run', detail: '调用统计 ' + JSON.stringify({
         id: call.id, code, resumed, promptBytes: Buffer.byteLength(prompt), ...meter.finish(true),
-        ...(agy ? { usageScope: 'agy-turn-delta', usageBasis:'agy-excludes-cache-reads' }
+        ...(agy ? { usageScope: 'agy-turn-delta', usageBasis:'agy-excludes-cache-reads', agyContinuation }
           : resumed ? { usageScope: 'raw-resumed-thread' } : {}),
       }) })
       const changedAfterRead = changes?.()
