@@ -141,6 +141,10 @@ export function reviewInventory() {
       if (!bound) throw Error('尚未取得合并清单')
       for (const name of names) missing.delete(name)
     },
+    pending() {
+      if (!bound) throw Error('尚未取得合并清单')
+      return [...missing]
+    },
     verify() {
       if (!bound || missing.size) throw Error('缺少合并后实际变更文件的完整读取凭据')
     },

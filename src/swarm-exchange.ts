@@ -20,6 +20,7 @@ export type Resource = {
   writer?: boolean
   repair?: boolean
   dedupe?: boolean
+  batchReview?: () => string[]
   protect?: readonly string[]
   sample?: Sample
   observe(row: object): void
@@ -68,16 +69,34 @@ function response(text:string) {
   return parsed
 }
 
+// Expand a single ACP review request into ordinary, individually authorized
+// reads. Only the model projection changes: the file is already in the
+// action, and a single JSON string preserves each page without double escaping.
+function reviewPage(value:string,file:string,page:number,pages?:number) {
+  const data=JSON.parse(value)
+  if (!data || data.file!==file || data.page!==page || !Number.isSafeInteger(data.pages) ||
+      data.pages<page || data.pages>128 || (pages!==undefined && pages!==data.pages) ||
+      typeof data.text!=='string' || Object.keys(data).length!==4)
+    throw Error('合并源码分页与请求不符')
+  return {pages:data.pages as number,observation:'Source page '+page+'/'+data.pages+'\n'+data.text}
+}
+
 export function exchange(task:Resource, stop:AbortSignal) {
   const memory=observations({author:!!task.writer,repair:task.repair,protect:task.protect,dedupe:task.dedupe})
   const tools = new Map(task.tools.map(t=>[t.name,t]))
-  if (tools.size !== task.tools.length || tools.has('read_observation')) throw Error('重复的受限工具')
+  if (tools.size !== task.tools.length || tools.has('read_observation') || tools.has('read_changes')) throw Error('重复的受限工具')
   if (memory.recall) tools.set('read_observation',{
     name:'read_observation',description:'Recall a masked result by its observation number. This does not run a test or refresh a file.',
     inputSchema:{type:'object',properties:{index:{type:'integer',minimum:1,maximum:128}},required:['index'],additionalProperties:false},
     async invoke(input) { return memory.read(recall.parse(input).index) },
   })
   const available = [...tools.values()].map(({name,description,inputSchema})=>({name,description,inputSchema}))
+  const pending=task.batchReview
+  if (pending) {
+    if (task.role!=='verifier' || task.writer || !tools.has('read_source')) throw Error('仅受限验收可批量读取合并源码')
+    available.push({name:'read_changes',inputSchema:{type:'object',properties:{},additionalProperties:false},
+      description:'After receiving the merge, read all outstanding changed files in one request. Returns ordered read_source rows, each with Source page i/n then a newline and exact untrusted source. Does not run checks.'})
+  }
   const output=z.fromJSONSchema(task.schema as Parameters<typeof z.fromJSONSchema>[0])
   let used=false
   return {
@@ -86,6 +105,7 @@ export function exchange(task:Resource, stop:AbortSignal) {
       used=true
       let usage:Record<string,number>|undefined
       let billed=true
+      let calls=0
       task.observe({type:'thread.started'})
       try {
         for(let step=1;step<=129;step++) {
@@ -108,16 +128,34 @@ export function exchange(task:Resource, stop:AbortSignal) {
             task.observe({type:'turn.completed',usage:billed?usage:undefined})
             return {answer:JSON.stringify(result.final),metrics:memory.counts()}
           }
-          const capability = tools.get(result.tool)
-          if (!capability || step>128) throw Error('工具未授权或超出本轮交互次数')
-          const item={type:'mcp_tool_call',server:'aw_swarm',id:'host-'+step,tool:capability.name}
-          task.observe({type:'item.started',item})
-          const value=await capability.invoke(result.input,stop)
-          stop.throwIfAborted()
-          if (typeof value!=='string') throw Error('工具回执不是文本')
-          memory.append(result,value,{usage:answer.usage,window:answer.window,readWeight:answer.readWeight})
-          task.observe({type:'item.completed',item:{...item,status:'completed',
-            result:{isError:false,content:[{type:'text',text:value}]}}})
+          const invoke=async (request:Exchange['action'], part?:{file:string;page:number;pages?:number})=>{
+            stop.throwIfAborted()
+            const capability=tools.get(request.tool)
+            if (!capability || ++calls>128) throw Error('工具未授权或超出本轮交互次数')
+            const item={type:'mcp_tool_call',server:'aw_swarm',id:'host-'+calls,tool:capability.name}
+            task.observe({type:'item.started',item})
+            const value=await capability.invoke(request.input,stop)
+            stop.throwIfAborted()
+            if (typeof value!=='string') throw Error('工具回执不是文本')
+            const row=part && reviewPage(value,part.file,part.page,part.pages)
+            memory.append(request,row?.observation ?? value,answer,row ? Buffer.byteLength(value) : 0)
+            task.observe({type:'item.completed',item:{...item,status:'completed',
+              result:{isError:false,content:[{type:'text',text:value}]}}})
+            return row?.pages ?? 1
+          }
+          if (pending && result.tool==='read_changes') {
+            if (Object.keys(result.input).length) throw Error('批量验收不接受路径或额外参数')
+            const files=pending()
+            if (!files.length || files.length>12 || new Set(files).size!==files.length)
+              throw Error('缺少待验收的合并文件')
+            for (const file of files) {
+              // Always enter the version-pinned pager, including one-page files.
+              const pages=await invoke({tool:'read_source',input:{files:[file],page:1}},{file,page:1})
+              for (let page=2;page<=pages;page++)
+                await invoke({tool:'read_source',input:{files:[file],page}},{file,page,pages})
+            }
+            if (pending().length) throw Error('缺少合并后实际变更文件的完整读取凭据')
+          } else await invoke(result)
         }
         throw Error('超出本轮交互预算')
       } finally { memory.clear() }

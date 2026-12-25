@@ -490,6 +490,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const review = call.name === 'verifier' && (writing || !!recoveryRoot || !!rules.length)
     const deep = review && rules.length > 0
     const inventory = restricted && review && builds ? reviewInventory() : undefined
+    const batchReview = acp && windowed && inventory ? inventory.pending : undefined
     const diagnostics: string[] = []
     const required = review ? replay.list() : []
     if (review) replay.assertReady()
@@ -609,7 +610,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         reviewedPublication = audit.publication
         ledger?.bind(audit.publication,audit.names)
         const omitted = inventory!.bind(audit.names,merged)
-        if (omitted.length) lines.push('此次候选未附全部修改后的源码。批准前必须用 read_source 读完以下每个合并文件的全文（可分批）。' +
+        if (omitted.length) lines.push('此次候选未附全部修改后的源码。' +
+          (batchReview?'批准前必须读完以下每个合并文件的全文。可在独立实测后用 read_changes({}) 一次取得尚缺的全部源码，逐项检查后再裁决。也可用 read_source 分批查阅。':
+            '批准前必须用 read_source 读完以下每个合并文件的全文（可分批）。') +
           (windowed?'一次一个文件，若返回 pages 则用 page 依次取齐剩余页，页码从 1 开始。':'') +
           '预备阶段的原文、路径和作者报告不算本轮交付内容。' + JSON.stringify(omitted))
         const tag = '第 ' + audit.turn + ' 轮 · ' + audit.publication.slice(0,24)
@@ -938,7 +941,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           checkRead:early ? () => scope.gate!.assertDelivered() : undefined})
         try {
           const task:Resource = {
-            model:route.model!, effort, role:call.name, prompt, tools,
+            model:route.model!, effort, role:call.name, prompt, tools, batchReview,
             schema:coordinator ? planning : deep ? reviewSchema : concise ? completion : reply,
             sample:meter?.sample,
             observe:row => receive!(JSON.stringify(row) + '\n'),

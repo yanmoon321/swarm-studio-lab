@@ -123,12 +123,13 @@ export function observations(options: { author: boolean; protect?: readonly stri
     get recall() {
       return masks
     },
-    append(request: Action, result: string, hint: Hint = {}) {
+    append(request: Action, result: string, hint: Hint = {}, originalBytes = 0) {
       const parsed = action.parse(request)
       const id = history.length + 1
-      const size = Buffer.byteLength(result)
+      // Compact source projection must not buy extra host tool budget.
+      const size = Math.max(Buffer.byteLength(result),originalBytes)
       const cost = size + Buffer.byteLength(JSON.stringify(request))
-      if (history.length >= 128 || size > 384 * 1024 || cost + bytes > 8 * 1024 * 1024)
+      if (history.length >= 128 || !Number.isSafeInteger(size) || size > 384 * 1024 || cost + bytes > 8 * 1024 * 1024)
         throw Error('受限执行超出本轮交互预算')
       bytes += cost
       // A successful recall is another copy of an approved result. Reuse
