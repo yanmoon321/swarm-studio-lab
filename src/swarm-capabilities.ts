@@ -6,9 +6,16 @@ import { generatedGuide } from './managed-instructions.js'
 import { file, save } from './workspace.js'
 import { intents } from './swarm-mail.js'
 import { sandboxRun } from './swarm-sandbox.js'
+import { variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
 import { sourcePath, sourceView, safeMessage, type Work } from './swarm-work.js'
 import type { Capability } from './swarm-exchange.js'
+
+type ExampleResult = {
+  passed:boolean
+  publicPassed?:boolean
+  supplemental?:{passed:boolean;count?:number}
+}
 
 type Grants = {
   root: string
@@ -28,7 +35,8 @@ type Grants = {
   modules?: string[]
   tested?: (rows:[string,string][],ok:boolean,examples:boolean) => void
   overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
-  examples?: (root:string, signal:AbortSignal) => Promise<{passed:boolean}>
+  examples?: (root:string, signal:AbortSignal) => Promise<ExampleResult>
+  prepareChecks?: (rows:unknown) => () => void
   draft?: {
     run: (signal: AbortSignal) => Promise<unknown>
     invalidate: () => void
@@ -269,6 +277,8 @@ export function capabilities(g: Grants) {
     granted = new Set(g.owns ?? [])
   if ([...granted].some((n) => !selected.has(n)) || selected.size > 12 || !selected.size)
     throw Error('缺少可复核的已授权源码视图')
+  if (g.prepareChecks && (!g.examples || !g.tested || g.draft || !granted.size || g.assert || g.early))
+    throw Error('边界补测仅供具有公开契约的作者使用')
   if ((g.overlay || g.examples) && (!granted.size || g.assert || g.early))
     throw Error('仅开发者可使用上游快照或公开接口自测')
   const retrieve = (names: string[]) => {
@@ -302,17 +312,25 @@ export function capabilities(g: Grants) {
   if (!granted.size) return tools
   const initial = new Map(retrieve([...granted]))
   let testing = false
+  let savedChecks = false
+  const extra = g.prepareChecks ? {checks:variants.optional()} : {}
+  const tip = g.prepareChecks
+    ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result.'
+    : ''
   const change = z.strictObject({ file: string, before: string.optional(), text: string.max(96000) })
   tools.push(
     capability(
       'edit_source',
-      'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.',
-      z.strictObject({ edits: z.array(change).min(1).max(12) }),
-      async ({ edits }, signal) => {
+      'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.' + tip,
+      z.strictObject({ edits: z.array(change).min(1).max(12), ...extra }),
+      async (input, signal) => {
+        const { edits } = input
+        const checks = 'checks' in input ? input.checks : undefined
         if (testing || g.draft?.busy?.()) throw Error('自测进行中，不能改动源码')
         const names = edits.map((e) => e.file)
         if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
           throw Error('越界或重复修改')
+        const install = checks === undefined ? undefined : g.prepareChecks!(checks)
         const pending = []
         for (const { file: name, before, text } of edits) {
           const current = retrieve([name])[0][1]
@@ -342,6 +360,11 @@ export function capabilities(g: Grants) {
           initial.set(name, body)
           work({ kind: 'write', detail: '已更新负责文件', file: name })
         }
+        if (install) {
+          install()
+          savedChecks = true
+        }
+        if (savedChecks) return JSON.stringify({ applied:true, files:names, ...await selftest(signal) })
         if (!g.draft) return JSON.stringify({ applied: true, files: names })
         testing = true
         try {
@@ -363,10 +386,14 @@ export function capabilities(g: Grants) {
         ' script on the selected source snapshot only. Offline, read-only, no installed packages, use relative paths under the current directory. This does not replace independent checks.' +
         ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.' +
         (g.examples ? ' Pass {} to run typed examples for your assigned modules.' : '') +
+        (g.prepareChecks ? ' Reruns saved edit_source checks. Supply checks to correct expectations in order or append tests.' : '') +
         (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),
       z.strictObject({ script: source.optional(), reuse: z.boolean().optional(),
-        before: source.optional(), after: string.max(32768).optional() }),
-      async ({ script, reuse, before, after }, signal) => {
+        before: source.optional(), after: string.max(32768).optional(), ...extra }),
+      async (input, signal) => {
+        let { script } = input
+        const { reuse, before, after } = input
+        const checks = 'checks' in input ? input.checks : undefined
         if (testing) throw Error('同一作者不能并发执行两个自测')
         if (reuse) {
           if (!lastScript || script !== undefined || (before === undefined) !== (after === undefined))
@@ -384,64 +411,79 @@ export function capabilities(g: Grants) {
           if (!pending) throw Error('还没有需要等待的写后检查')
           return JSON.stringify({ publicTests:await pending })
         }
-        const current = retrieve([...selected])
-        const {rows,mounts} = g.overlay?.(current) ?? {rows:current,mounts:undefined}
-        const snapshot = fs.mkdtempSync(path.join(g.privateDir, 'unit-'))
-        testing = true
-        try {
-          for (const [name, body] of rows) save(file(snapshot, name), body)
-          if (mounts?.length) work({ kind:'read', detail:'自测只读挂载已完成上游 · ' + mounts.length + ' 位' })
-          if (script === undefined) {
-            work({kind:'test',detail:'作者自测 · 公开接口'})
-            const examples = await g.examples!(snapshot,signal)
-            g.tested?.(rows,examples.passed,true)
-            if (!examples.passed) g.draft?.invalidate()
-            work({kind:examples.passed?'result':'error', detail:'公开接口 · ' + (examples.passed?'通过':'未通过')})
-            return JSON.stringify({examples,mounts,publicTests:await g.draft?.wait?.()})
-          }
-          work({ kind: 'test', detail: '作者自测 · 只读无网沙箱' })
-          const command = python
-            ? ['python3', '-B', '-S', '-']
-            : ['node', '--permission', '--allow-fs-read=/work', '--no-warnings', '--input-type=module', '-']
-          // Always re-establish current evidence after a failed supplemental
-          // check. The two independent sandboxes see the same frozen files.
-          const [scriptRun,contractRun]=await Promise.allSettled([
-            sandboxRun(snapshot, command, 30000, signal, script, 4096),
-            g.examples?.(snapshot,signal),
-          ])
-          if (scriptRun.status==='rejected') throw scriptRun.reason
-          if (contractRun.status==='rejected') throw contractRun.reason
-          signal.throwIfAborted()
-          const result=scriptRun.value, examples=contractRun.value
-          const ok=result.code===0 && (!g.examples || examples?.passed===true)
-          lastScript = script
-          g.tested?.(rows,ok,!!examples)
-          if (!ok) g.draft?.invalidate()
-          if (examples) work({kind:examples.passed?'result':'error',detail:'公开接口复核 · '+(examples.passed?'通过':'未通过')})
-          work({
-            kind: result.code ? 'error' : 'result',
-            detail: '作者自测 · 退出码 ' + result.code + ' · ' + result.ms + ' ms',
-          })
-          return JSON.stringify({
-            code: result.code, examples,
-            stdout: safeMessage(result.stdout),
-            stderr: safeMessage(result.stderr),
-            trimmed: result.trimmed,
-            ...(result.code ? {rerun:'reuse:true'} : {}),
-            mounts,
-            publicTests: await g.draft?.wait?.(),
-          })
-        } catch (err) {
-          g.tested?.([],false,false)
-          g.draft?.invalidate()
-          throw err
-        } finally {
-          testing = false
-          if (path.dirname(snapshot) === g.privateDir && fs.realpathSync.native(snapshot) === snapshot)
-            fs.rmSync(snapshot, { recursive: true, force: true })
+        if (checks !== undefined) {
+          g.prepareChecks!(checks)()
+          savedChecks = true
         }
+        return JSON.stringify(await selftest(signal,script))
       },
     ),
   )
+  function reportExamples(result:ExampleResult, title:string) {
+    const passed = result.publicPassed ?? result.passed
+    work({kind:passed?'result':'error',detail:title+' · '+(passed?'通过':'未通过')})
+    const row = result.supplemental
+    if (row) work({kind:row.passed?'result':'error',detail:'作者边界补测 · '+(row.passed?row.count+' 例通过':'未通过')})
+  }
+  async function selftest(signal:AbortSignal,script?:string) {
+    if (g.prepareChecks) g.tested!([],false,false)
+    const current = retrieve([...selected])
+    const {rows,mounts} = g.overlay?.(current) ?? {rows:current,mounts:undefined}
+    const snapshot = fs.mkdtempSync(path.join(g.privateDir, 'unit-'))
+    testing = true
+    try {
+      for (const [name, body] of rows) save(file(snapshot, name), body)
+      if (mounts?.length) work({ kind:'read', detail:'自测只读挂载已完成上游 · ' + mounts.length + ' 位' })
+      if (script === undefined) {
+        work({kind:'test',detail:'作者自测 · 公开接口'})
+        const examples = await g.examples!(snapshot,signal)
+        signal.throwIfAborted()
+        g.tested?.(rows,examples.passed,true)
+        if (!examples.passed) g.draft?.invalidate()
+        reportExamples(examples,'公开接口')
+        return {examples,mounts,publicTests:await g.draft?.wait?.()}
+      }
+      work({ kind: 'test', detail: '作者自测 · 只读无网沙箱' })
+      const command = python
+        ? ['python3', '-B', '-S', '-']
+        : ['node', '--permission', '--allow-fs-read=/work', '--no-warnings', '--input-type=module', '-']
+      // Always re-establish current evidence after a failed supplemental
+      // check. The two independent sandboxes see the same frozen files.
+      const [scriptRun,contractRun]=await Promise.allSettled([
+        sandboxRun(snapshot, command, 30000, signal, script, 4096),
+        g.examples?.(snapshot,signal),
+      ])
+      if (scriptRun.status==='rejected') throw scriptRun.reason
+      if (contractRun.status==='rejected') throw contractRun.reason
+      signal.throwIfAborted()
+      const result=scriptRun.value, examples=contractRun.value
+      const ok=result.code===0 && (!g.examples || examples?.passed===true)
+      lastScript = script
+      g.tested?.(rows,ok,!!examples)
+      if (!ok) g.draft?.invalidate()
+      if (examples) reportExamples(examples,'公开接口复核')
+      work({
+        kind: result.code ? 'error' : 'result',
+        detail: '作者自测 · 退出码 ' + result.code + ' · ' + result.ms + ' ms',
+      })
+      return {
+        code: result.code, examples,
+        stdout: safeMessage(result.stdout),
+        stderr: safeMessage(result.stderr),
+        trimmed: result.trimmed,
+        ...(result.code ? {rerun:'reuse:true'} : {}),
+        mounts,
+        publicTests: await g.draft?.wait?.(),
+      }
+    } catch (err) {
+      g.tested?.([],false,false)
+      g.draft?.invalidate()
+      throw err
+    } finally {
+      testing = false
+      if (path.dirname(snapshot) === g.privateDir && fs.realpathSync.native(snapshot) === snapshot)
+        fs.rmSync(snapshot, { recursive: true, force: true })
+    }
+  }
   return tools
 }

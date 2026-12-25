@@ -4,10 +4,10 @@ import { z } from 'zod'
 import { hash } from './workspace.js'
 import { nativeProbe, probeModule } from './swarm-native-probe.js'
 import { safeMessage, sourceView } from './swarm-work.js'
+import { authorVariants, type Example } from './swarm-variants.js'
 import type { NodeDependencies } from './swarm-deps.js'
 
 type Pair = [string,string]
-type Example = { module: string; member: string; args: unknown[]; expect: {'':unknown}; pure?: boolean }
 const entry = z.strictObject({
   module: z.string(), member: z.string().regex(/^[a-zA-Z]\w{0,95}$/),
   args: z.array(z.unknown()).max(16), returns: z.unknown(), pure:z.boolean().optional(),
@@ -79,33 +79,61 @@ export function interfaces(document:string, scope: readonly string[], language: 
   const rows = z.array(entry).min(1).max(12).safeParse(decode(blocks[0][1]))
   if (!rows.success) return invalid()
   const examples: Example[] = []
+  const validators = new Map<Example,(args:unknown,result:unknown)=>boolean>()
   const signatures = new Set<string>()
   for (const {module,member,args,returns,pure,examples:cases} of rows.data) {
     const key = module+'#'+member
     if (!scope.includes(module) || !probeModule(module,language) || signatures.has(key)) return invalid()
     signatures.add(key)
     const inputs = args.map(item => predicate(item)), output = predicate(returns)
+    const accepts = (values:unknown,result:unknown) => Array.isArray(values) && values.length === inputs.length &&
+      inputs.every((check,i) => check(values[i])) && output(result)
     for (const [values,result] of cases) {
-      if (values.length !== inputs.length || !inputs.every((check,i) => check(values[i])) || !output(result) ||
+      if (!accepts(values,result) ||
           examples.some(e => e.module === module && e.member === member && isDeepStrictEqual(e.args,values))) return invalid()
-      examples.push({module,member,args:values,expect:{'':result},...(pure ? {pure} : {})})
+      const example = {module,member,args:values,expect:{'':result},...(pure ? {pure} : {})}
+      examples.push(example)
+      validators.set(example,accepts)
     }
   }
   if (examples.length > 16 || Buffer.byteLength(JSON.stringify(examples)) > 32768) return invalid()
+  // A separate runner and ledger per batch. Public examples run alone, in
+  // their original order. No author or merge check is independent evidence.
+  async function execute(group:Example[],root:string,signal:AbortSignal,timeout:number,deps?:NodeDependencies) {
+    if (!group.length) return invalid()
+    const runner = nativeProbe(root,group.map(c => c.module),[],[],() => {},timeout,signal,deps,language,{jsonOnly:true})
+    try {
+      const result = JSON.parse(await runner.submit(JSON.stringify(group),signal))
+      if (result.passed === true && result.count === group.length) return {passed:true,count:group.length}
+      return {passed:false,index:result.index,error:result.error,detail:result.detail}
+    } finally { runner.close() }
+  }
   return {
     examples,
     estimates: rows.data.flatMap(({module,work})=>work?[{file:module,...work}]:[]),
     async check(root:string, signal: AbortSignal, timeout:number, deps?:NodeDependencies, only?:readonly string[]) {
-      const group = only ? examples.filter(row => only.includes(row.module)) : examples
-      if (!group.length) return invalid()
-      // A separate runner and ledger. No case enters verifier history, no
-      // public check, even on the merge, is independent evidence.
-      const runner = nativeProbe(root,group.map(c => c.module),[],[],() => {},timeout,signal,deps,language,{jsonOnly:true})
-      try {
-        const result = JSON.parse(await runner.submit(JSON.stringify(group),signal))
-        if (result.passed === true && result.count === group.length) return {passed:true,count:group.length}
-        return {passed:false,index:result.index,error:result.error,detail:result.detail}
-      } finally { runner.close() }
+      return execute(only ? examples.filter(row=>only.includes(row.module)) : examples,root,signal,timeout,deps)
+    },
+    author(owns:readonly string[]) {
+      const local = examples.filter(row=>owns.includes(row.module))
+      if (!local.length) return invalid()
+      const cases = authorVariants(local,(base,args,result)=>validators.get(base)!(args,result),decode)
+      return {
+        prepare:cases.prepare,
+        active:cases.active,
+        async check(root:string,signal:AbortSignal) {
+          if (!cases.active()) return execute(local,root,signal,30000)
+          const [original,supplement] = await Promise.allSettled([
+            execute(local,root,signal,30000),
+            execute(cases.batch(),root,signal,30000),
+          ])
+          signal.throwIfAborted()
+          if (original.status==='rejected') throw original.reason
+          if (supplement.status==='rejected') throw supplement.reason
+          return { ...original.value, passed:original.value.passed && supplement.value.passed,
+            publicPassed:original.value.passed, supplemental:supplement.value }
+        },
+      }
     },
   }
 }
