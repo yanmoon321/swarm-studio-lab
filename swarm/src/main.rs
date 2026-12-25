@@ -19,6 +19,9 @@ type Result<T> = std::result::Result<T, String>;
 const REVIEW_PREPARING: &str = "并行准备验收";
 const REVIEW_READY: &str = "候选合并开始";
 const REVIEW_RECEIVED: &str = "已接收合并候选与验收证据";
+// Limit dispatch deferral to one turn's live-post allowance, even under
+// continuous traffic from other workers. This counts frames, not time.
+const WAKE_BATCH_LIMIT: usize = 16;
 
 #[derive(Default)]
 struct WorkBudget {
@@ -164,6 +167,8 @@ struct Team {
     names: BTreeSet<String>,
     active: BTreeSet<String>,
     pending: BTreeSet<String>,
+    // Remaining nonblocking reads before dispatching an idle recipient.
+    wake_batch: Option<usize>,
     routes: BTreeMap<String, Route>,
 }
 
@@ -236,6 +241,7 @@ impl Team {
         }
         for name in &next {
             self.pending.remove(name);
+            self.mentions.remove(name);
             self.active.insert(name.clone());
         }
         next
@@ -447,12 +453,50 @@ impl Swarm {
         })
     }
 
+    // Read only what is already queued. Keep the ordinary frame handler as the
+    // single place that validates, records and acknowledges each item. A frame
+    // for the next call or a control change is a dispatch boundary.
+    fn queued_wake(&mut self, team: &mut Team) -> Result<Option<Input>> {
+        let Some(left) = team.wake_batch else {
+            return Ok(None);
+        };
+        let next = if left > 0 {
+            self.input.try_recv().ok()
+        } else {
+            None
+        };
+        let join = match &next {
+            Some(Input::Control(c, _)) => {
+                c.action == Action::Send && team.pending.contains(&c.target)
+            }
+            Some(Input::Frame(Ok(frame))) => frame["id"]
+                .as_u64()
+                .and_then(|id| usize::try_from(id).ok())
+                .and_then(|id| self.calls.get(id)?.as_ref())
+                .is_some_and(|name| team.active.contains(name)),
+            _ => false,
+        };
+        if join {
+            team.wake_batch = Some(left - 1);
+        } else {
+            self.dispatch_ready(team)?;
+        }
+        Ok(next)
+    }
+
     fn frame(&mut self, mut team: Option<&mut Team>, accept: bool) -> Result<Option<Value>> {
         loop {
-            match self
-                .input
-                .recv_timeout(std::time::Duration::from_secs(1800))
-            {
+            let queued = match team.as_deref_mut() {
+                Some(t) => self.queued_wake(t)?,
+                None => None,
+            };
+            match queued.map_or_else(
+                || {
+                    self.input
+                        .recv_timeout(std::time::Duration::from_secs(1800))
+                },
+                Ok,
+            ) {
                 Ok(Input::Frame(frame)) => return frame.map(Some),
                 Ok(Input::Control(c, answer)) => {
                     if answer.is_closed() {
@@ -599,6 +643,20 @@ impl Swarm {
     }
 
     fn launch_ready(&mut self, team: &mut Team) -> Result<()> {
+        // One launch includes every pending post in its board snapshot. Let a
+        // burst for an idle member reach the board first. Initial allocation
+        // has no mentions. Further posts never reset the allowance.
+        if team.pending.iter().any(|n| {
+            team.mentions.contains_key(n) && !team.active.contains(n) && !team.paused.contains(n)
+        }) {
+            team.wake_batch.get_or_insert(WAKE_BATCH_LIMIT);
+            return Ok(());
+        }
+        self.dispatch_ready(team)
+    }
+
+    fn dispatch_ready(&mut self, team: &mut Team) -> Result<()> {
+        team.wake_batch = None;
         let reserved = self
             .preparing_review
             .map(|_| self.routes["verifier"].provider.as_str());

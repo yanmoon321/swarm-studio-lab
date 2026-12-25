@@ -151,6 +151,183 @@ fn done(id: usize) -> Value {
     json!({"id":id,"output":reply.to_string()})
 }
 
+fn post_wake(text: &str) -> Value {
+    json!({"id":2,"post":{"message":text,"to":["a"],"intent":"request","blocked":false}})
+}
+
+fn issue_wake(id: usize) -> Value {
+    json!({"id":id,"output":json!({"message":"same defect","blocked":false,"to":["a"]}).to_string()})
+}
+
+fn send_wake() -> Value {
+    json!({"action":Action::Send,"target":"a"})
+}
+
+#[test]
+fn idle_author_gets_one_snapshot_for_queued_requests_and_receipts() {
+    for prepare in [false, true] {
+        let id = if prepare { 4 } else { 3 };
+        let mut reply = post_wake("clarification");
+        reply["post"]["intent"] = json!("reply");
+        reply["post"]["replyTo"] = json!(2);
+        let mut frames = vec![
+            done(1),
+            post_wake("first"),
+            json!({"id":2,"work":{"kind":"read","detail":"check"}}),
+            reply,
+            send_wake(),
+            send_wake(),
+            issue_wake(2),
+            done(id),
+        ];
+        if prepare {
+            frames.push(received(3));
+        }
+        frames.extend([done(if prepare { 3 } else { 4 }), json!({"sealed":true})]);
+        let (result, rows) = run(prepare, 5, frames);
+        result.unwrap();
+        let start = rows
+            .iter()
+            .position(|r| r["type"] == "call" && r["id"] == id)
+            .unwrap();
+        let posts = rows[..start]
+            .iter()
+            .map(|f| &f["row"])
+            .filter(|r| r["type"] == "post")
+            .collect::<Vec<_>>();
+        assert_eq!(rows[start]["name"], "a");
+        assert_eq!(rows[start]["boardSize"], posts.len());
+        let batch = &posts[posts.len() - 5..];
+        assert_eq!(
+            batch
+                .iter()
+                .map(|p| p["message"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "first",
+                "clarification",
+                "next-model",
+                "next-model",
+                "same defect"
+            ]
+        );
+        assert_eq!(batch[1]["replyTo"], 2);
+        assert_eq!(batch[1]["intent"], "reply");
+        assert!(batch
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()));
+        assert_eq!(rows.last().unwrap()["row"]["turns"], 5);
+    }
+}
+
+#[test]
+fn late_and_unread_requests_survive_and_a_complete_read_settles_the_wake() {
+    // Six posts at launch, seven after the second request.
+    for (seen, expected) in [(None, 6), (Some(6), 6), (Some(7), 5), (Some(8), 6)] {
+        let mut script = vec![done(1), post_wake("first")];
+        // A work frame from the new call fences the prequeued burst.
+        script.push(json!({"id":3,"work":{"kind":"read","detail":"started"}}));
+        script.push(post_wake("second"));
+        if let Some(n) = seen {
+            script.push(json!({"id":3,"seen":n}));
+        }
+        script.extend([done(2), done(3)]);
+        if expected == 6 {
+            script.push(done(4));
+        }
+        script.extend([done(expected - 1), json!({"sealed":true})]);
+        let (result, rows) = run(false, expected, script);
+        result.unwrap();
+        assert_eq!(rows.last().unwrap()["row"]["turns"], expected);
+        assert_eq!(
+            rows.iter()
+                .filter(|f| f["type"] == "call" && f["name"] == "a")
+                .count(),
+            expected - 3
+        );
+    }
+}
+
+#[test]
+fn identical_defect_on_a_new_review_still_returns_to_the_author() {
+    let (result, rows) = run(
+        false,
+        8,
+        vec![
+            done(1),
+            done(2),
+            issue_wake(3),
+            done(4),
+            issue_wake(5),
+            done(6),
+            done(7),
+            json!({"sealed":true}),
+        ],
+    );
+    result.unwrap();
+    let names = rows
+        .iter()
+        .filter(|r| r["type"] == "call")
+        .map(|r| r["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "coordinator",
+            "a",
+            "b",
+            "verifier",
+            "a",
+            "verifier",
+            "a",
+            "verifier"
+        ]
+    );
+}
+
+#[test]
+fn queued_traffic_cannot_starve_an_idle_author_or_bypass_model_changes() {
+    for model in [false, true] {
+        let mut script = vec![done(1), post_wake("first")];
+        if model {
+            script.push(json!({"action":Action::Model,"target":"a"}));
+        } else {
+            for _ in 0..crate::WAKE_BATCH_LIMIT {
+                script.push(json!({"id":2,"work":{"kind":"read","detail":"progress"}}));
+            }
+        }
+        script.extend([
+            post_wake("second"),
+            done(2),
+            done(3),
+            done(4),
+            done(5),
+            json!({"sealed":true}),
+        ]);
+        let (result, rows) = run(false, 6, script);
+        result.unwrap();
+        let starts = rows
+            .iter()
+            .filter(|r| r["type"] == "call" && r["name"] == "a")
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 3);
+        assert!(starts[1]["model"].is_null());
+        assert_eq!(starts[2]["model"] == "next-model", model);
+    }
+}
+
+#[test]
+fn queued_requests_never_consume_the_review_reservation() {
+    let (result, rows) = run(
+        false,
+        4,
+        vec![done(1), post_wake("first"), post_wake("second"), done(2)],
+    );
+    assert!(result.unwrap_err().contains("调用上限"));
+    assert!(!rows.iter().any(|r| r["type"] == "seal"));
+    assert_eq!(rows.iter().filter(|r| r["type"] == "call").count(), 3);
+}
+
 fn received(id: usize) -> Value {
     json!({"id":id,"work":{"kind":"review","detail":crate::REVIEW_RECEIVED}})
 }
