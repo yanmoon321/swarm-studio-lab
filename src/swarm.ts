@@ -14,6 +14,7 @@ import { interfaces, selfTestRecord, upstream } from './swarm-interfaces.js'
 import { capabilities, checkToolScope, reviewInventory } from './swarm-capabilities.js'
 import { delivery, measurements } from './swarm-measurement.js'
 import { directPlan, interfacePlan, teamPolicy } from './swarm-team.js'
+import { executionPreset } from './swarm-preset.js'
 import { candidateGate, serialGate } from './swarm-gate.js'
 import { replayCases } from './swarm-replay.js'
 import { cooperation } from './swarm-cooperation.js'
@@ -164,7 +165,7 @@ function publishRow(event: Event, json: boolean) {
 }
 export async function swarm(args: string[], delegate = false, recovery?: Recovery) {
   const usage = delegate
-    ? 'agent-workflow delegate "目标和约束" [--write] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--compact-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
+    ? 'agent-workflow delegate "目标和约束" [--write] [--preset fast] [--writers open|auto|1..6] [--scope 文件 ...] [--context-file 需求.md] [--reuse-session] [--reuse-agy-session] [--compact-startup] [--windows-mxc] [--sandbox-checks [--node-deps] [--probe node|python] [--probe-entry 文件#导出[:tuple]] [--isolated-tools review|all] [--prefetch-references] [--dedupe-observations] [--draft-checks] [--prepared-review] [--compact-review] [--typed-contracts]] [--prefetch] [--repo-map] [--role-context] [--local-tools] [--interface-delta] [--overlap-review] [--metrics] [--comet 变更名 --session 真实会话 [--review independent|current-session] [--replan]] [--host ID] [--platform [成员名=]平台 ...] [--model ID] [--effort 档位] [--json]'
     : swarmUsage
   if (!args.length || args.includes('--help')) return console.log(usage)
   if (workerId()) throw Error('禁止递归派发')
@@ -178,6 +179,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       build: { type: 'string', multiple: true },
       write: { type: 'boolean' },
       'context-file': { type: 'string' },
+      preset: { type: 'string' },
       'reuse-session': { type: 'boolean' },
       'reuse-agy-session': { type: 'boolean' },
       'overlap-review': { type: 'boolean' },
@@ -246,6 +248,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (delegate && !settings) throw Error('自动委派需要已接入的项目')
   const writing = !!(v.write || v.build)
   const ordinary = delegate && v.write && !linked && !recovery
+  const preset = executionPreset(v, !!ordinary, settings?.roles.build?.swarmWriters)
+  if (preset) Object.assign(v, preset.flags)
   if (v['reuse-agy-session'] && !ordinary) throw Error('--reuse-agy-session 仅用于普通 delegate --write')
   if ((v.writers !== undefined || v.scope) && !ordinary) throw Error('--writers 和 --scope 仅用于普通 delegate --write')
   const sandboxed = !!v['sandbox-checks']
@@ -536,6 +540,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       })
     }
     if (coordinator && context) work({ kind: 'read', detail: context.marker(id) })
+    if (coordinator && preset) work({kind:'run', detail:'fast · ' + preset.note})
     if (coordinator && sandboxed) work({kind:'read',detail:sandboxPolicy})
     if (coordinator && profile) work({kind:'read',detail:profile})
     if (coordinator && ordinary && (team.direct || contracts) && mapped && opening && v.probe && !proofLog.nodeScript &&
