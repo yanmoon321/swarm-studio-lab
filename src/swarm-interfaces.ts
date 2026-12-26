@@ -8,6 +8,8 @@ import { authorVariants, type Example } from './swarm-variants.js'
 import type { NodeDependencies } from './swarm-deps.js'
 
 type Pair = [string,string]
+type Prepared = {module:string; member?:string; args:unknown[]; tupleArgs?:unknown; floatArgs?:unknown; expect:Record<string,unknown>;
+  keys?:string[]; raises?:unknown}
 const entry = z.strictObject({
   module: z.string(), member: z.string().regex(/^[a-zA-Z]\w{0,95}$/),
   args: z.array(z.unknown()).max(16), returns: z.unknown(), pure:z.boolean().optional(),
@@ -18,11 +20,16 @@ const invalid = (): never => { throw Error('公开接口契约不符合本轮文
 
 // The grammar is data, not code. Objects have exactly their named fields,
 // [T] is a homogeneous list. No expressions, links, coercion or schema refs.
-function predicate(schema: unknown, depth = 0): (value: unknown) => boolean {
+function predicate(schema: unknown, depth = 0, probe=false): (value: unknown) => boolean {
   if (depth > 8) return invalid()
   if (typeof schema === 'string' && /^(?:string|integer|number|boolean)\?$/.test(schema)) {
-    const child = predicate(schema.slice(0,-1),depth+1)
+    const child = predicate(schema.slice(0,-1),depth+1,probe)
     return value => value === null || child(value)
+  }
+  if (probe && (schema==='integer' || schema==='number')) {
+    const check=predicate(schema,depth)
+    return value=>check(value) || (typeof value==='string' && /^-?\d+$/.test(value)) ||
+      (!!value && typeof value==='object' && Object.hasOwn(value,'$int'))
   }
   switch (schema) {
     case 'boolean': return value => typeof value === 'boolean'
@@ -33,14 +40,33 @@ function predicate(schema: unknown, depth = 0): (value: unknown) => boolean {
   }
   if (Array.isArray(schema)) {
     if (schema.length !== 1) return invalid()
-    const child = predicate(schema[0],depth+1)
+    const child = predicate(schema[0],depth+1,probe)
     return value => Array.isArray(value) && value.every(child)
   }
   if (!schema || typeof schema !== 'object') return invalid()
-  const fields = Object.entries(schema).map(([key,type]) => [key,predicate(type,depth+1)] as const)
+  const fields = Object.entries(schema).map(([key,type]) => [key,predicate(type,depth+1,probe)] as const)
   return value => !!value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === fields.length &&
     fields.every(([key,check]) => Object.hasOwn(value,key) && check((value as Record<string,unknown>)[key]))
+}
+
+// Follow the assertion reader, not JavaScript property lookup. In particular,
+// the length of a string is not a result field in the Python probe.
+function resultField(schema:unknown, path:string, node:boolean):unknown {
+  for (const key of path ? path.split('.') : []) {
+    if (Array.isArray(schema)) {
+      if (key==='length') schema='integer'
+      else if (/^(0|[1-9]\d*)$/.test(key)) schema=schema[0]
+      else return
+    } else if (node && (schema==='string' || schema==='string?')) {
+      if (key==='length') schema='integer'
+      else if (/^(0|[1-9]\d*)$/.test(key)) schema='string'
+      else return
+    } else if (schema && typeof schema==='object' && Object.hasOwn(schema,key))
+      schema=(schema as Record<string,unknown>)[key]
+    else return
+  }
+  return schema
 }
 
 function decode(input: string): unknown {
@@ -111,6 +137,39 @@ export function interfaces(document:string, scope: readonly string[], language: 
   }
   return {
     examples,
+    review: {
+      anchors:rows.data.length===1 && rows.data[0].pure ? examples : undefined,
+      // Check only declared calls. Invalid inputs, extension methods and
+      // exception probes have their own semantics outside the success schema.
+      preflight(cases:Prepared[]) {
+        let fresh=false
+        for (const [i,c] of cases.entries()) {
+          const declared=rows.data.find(r=>r.module===c.module && r.member===c.member)
+          const sample=!c.tupleArgs && !c.floatArgs && examples.find(e=>e.module===c.module && e.member===c.member &&
+            isDeepStrictEqual(e.args,c.args))
+          if (!sample) fresh=true
+          const label='独立反例 '+(i+1)+' '
+          if (sample && declared?.pure && (c.raises || (Object.hasOwn(c.expect,'') &&
+              !isDeepStrictEqual(c.expect[''],sample.expect[''])))) return label+'与公开示例矛盾'
+          if (!declared || c.raises || c.tupleArgs || c.args.length!==declared.args.length ||
+              !declared.args.every((type,j)=>predicate(type)(c.args[j]))) continue
+          const output=declared.returns
+          if (c.keys && !(language==='node' && Array.isArray(output)) &&
+              (!output || typeof output!=='object' || Array.isArray(output) ||
+              !isDeepStrictEqual([...c.keys].sort(),Object.keys(output).sort()))) return label+'keys 不符返回契约'
+          for (const [path,value] of Object.entries(c.expect)) {
+            const type=resultField(output,path,language==='node')
+            if (type===undefined) return label+'的断言路径不在返回契约中，空键表示完整结果'
+            // Exact integer probes use separate lossless encodings outside
+            // the JSON example grammar. Leave their comparison to nativeProbe.
+            if (!predicate(type,0,true)(value))
+              return label+'预期类型或完整返回字段不符契约'
+          }
+        }
+        if (!fresh) return '须自拟新实参，公开示例不算独立证据'
+        return undefined
+      },
+    },
     estimates: rows.data.flatMap(({module,work})=>work?[{file:module,...work}]:[]),
     // Only project the validated machine block. Keep every prose section,
     // including other modules' requirements, in its original spelling.

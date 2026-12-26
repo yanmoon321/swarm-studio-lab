@@ -544,7 +544,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       const row = JSON.parse(result)
       ledger?.sample(row)
       if (row.passed) work({kind:'result',detail:'独立样本 · ' + row.count + ' 例通过 · ' + (Date.now()-start) + ' ms'+
-        (row.tupleArguments ? ' · '+row.tupleArguments+' 个元组实参' : '')})
+        (row.tupleArguments ? ' · '+row.tupleArguments+' 个元组实参' : '')+
+        (row.floatArguments ? ' · '+row.floatArguments+' 处浮点类型' : '')})
       return instrumented ? scope.gate!.submitted(result) : result
     })
     if (probe && !codex) {
@@ -760,7 +761,11 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       : probeGuide(!!targets.length, false,
       '只经独立沙箱实测自拟反例，勿在命令行运行项目。每批需全新实参组合。' +
       (staged ? (calculated ?
-        '首步 derive_cases 的 program 填完整'+(v.probe==='python'?'Python 3 脚本，赋值 cases=[...]，大整数直接用 int，自动无损编码。':'Node ESM，定义 const cases=[...]，用 BigInt 独立计算大整数。')+
+        '首步 derive_cases 的 program 填完整'+(v.probe==='python'?'Python 3 脚本。':'Node ESM。')+
+        (contracts?.review.anchors ?
+          '优先传 reference:true。定义同步函数 oracle（签名同目标，返回完整结果）和 inputs（自拟正常调用的实参数组列表），用简单独立算法。宿主自动计算反例并先比对全部公开示例，不一致时按需求修正。可另定义 cases 数组追加异常等断言。无法建立参考算法时省略 reference，直接定义 cases。' :
+          '定义 cases 数组。')+
+        (v.probe==='python'?'大整数直接用 int，自动无损编码。':'用 BigInt 独立计算大整数。')+
         '直接用表达式从输入推导全部数量、边界、舍入和总计，勿口算或打印。没有项目、依赖、候选或历史回执。ready:true 后调用 swarm_candidate({})。' :
         '首步 swarm_candidate 的 cases 填反例对象数组。')+
         '收取完整候选后调用 swarm_assert({}) 实测原批次，不重复填写。arities 依次列出各例实参数量。有疑问用 inspect_case({index}) 按序号核对实参。再补测才传新 cases。' :
@@ -993,7 +998,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
             if (examples) work({kind:'read',detail:'作者开场 · 原始数据样本 '+Buffer.byteLength(examples)+' B'})
           }} : undefined,
           candidate:scope.candidate?.url, early, assert:!!submit, privateDir:dir, language:v.probe === 'python' ? 'python' : 'node',
-          draft:scheduled ?? draft, preflight:preflight?.run, prepareCases:staged, deriveCases:calculated, received:inventory?.receive, overlay:peer?.overlay, tested:(signed ?? peer)?.tested,
+          draft:scheduled ?? draft, preflight:preflight?.run, prepareCases:staged, deriveCases:calculated,
+          reviewContract:calculated ? contracts?.review : undefined,
+          received:inventory?.receive, overlay:peer?.overlay, tested:(signed ?? peer)?.tested,
           prepareChecks:boundaries?.prepare, otherContracts,
           examples:boundaries?.check ?? (hasExamples && contracts && job?.owns
             ? (snapshot,signal) => contracts.check(snapshot,signal,30000,undefined,job.owns) : undefined),

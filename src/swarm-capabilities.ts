@@ -8,6 +8,7 @@ import { intents } from './swarm-mail.js'
 import { sandboxRun } from './swarm-sandbox.js'
 import { RegisteredChecksError, variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
+import type { interfaces } from './swarm-interfaces.js'
 import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
 import { literalExamples, SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
 import type { Capability } from './swarm-exchange.js'
@@ -34,6 +35,7 @@ type Grants = {
   inspect?: (index: number) => string
   prepareCases?: boolean
   deriveCases?: boolean
+  reviewContract?: ReturnType<typeof interfaces>['review']
   modules?: string[]
   tested?: (rows:[string,string][],ok:boolean,examples:boolean) => void
   overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
@@ -229,6 +231,7 @@ export function capabilities(g: Grants) {
     keys: z.array(string).optional(),
     pure: z.boolean().optional(),
     ...(g.language === 'python' ? { raises: z.boolean().optional(),
+      floatArgs:z.array(string).min(1).optional(),
       tupleArgs:z.array(z.number().int().nonnegative()).min(1).optional() } : {}),
   })
   // Never run an early plan on the candidate, share it with the developer, or accept it as
@@ -241,19 +244,24 @@ export function capabilities(g: Grants) {
   if (g.prepareCases) {
     if (!g.assert || !g.candidate || !g.early || !g.checkRead) throw Error('缺少预备验收通道')
     if (g.deriveCases) {
+      const anchors=g.reviewContract?.anchors
       const builder = caseBuilder(g.privateDir,g.language,value=>{
         const parsed=batch.safeParse(value)
         if(!parsed.success || !isDeepStrictEqual(parsed.data,value) ||
             parsed.data.some(row=>!Object.keys(row.expect).length)) return
-        return JSON.stringify(parsed.data)
-      })
+        const error=g.reviewContract?.preflight(parsed.data)
+        return error ? {error} : JSON.stringify(parsed.data)
+      },anchors)
       tools.push(capability('derive_cases',
         'Before receiving the merge, define cases as an array in an empty offline '+
           (g.language==='python'?'Python 3':'Node ESM')+
-          ' sandbox. Calculate expectations independently using code. No output, files or project imports. Success freezes this batch. No tests run here.',
-        z.strictObject({program:string.min(1).max(32768)}),async ({program},signal)=>{
-          const result=await builder.derive(program,signal)
+          ' sandbox. Calculate expectations independently using code. No output, files or project imports. Success freezes this batch. No tests run here.'+
+          (anchors?' Prefer reference:true with a synchronous oracle(...args) and inputs (array of new argument arrays). The host checks public examples separately. Optional cases append extra probes.':''),
+        z.strictObject({program:string.min(1).max(32768),...(anchors?{reference:z.boolean().optional()}:{})}),async ({program,reference},signal)=>{
+          const result=await builder.derive(program,signal,reference===true)
           const status=JSON.parse(result)
+          if (status.conflict) work({kind:'run',detail:'参考计算冲突 · 公开示例 '+status.conflict})
+          if (status.calibrated) work({kind:'run',detail:'参考计算一致 · '+status.calibrated+' 个公开示例'})
           if (status.ready) work({kind:'run',detail:'已冻结独立反例 · '+status.count+' 例'})
           return result
         }))

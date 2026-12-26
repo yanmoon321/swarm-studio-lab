@@ -6,6 +6,7 @@ type Call = {
   member?: string
   args: unknown[]
   tupleArgs?: number[]
+  floatArgs?: string[]
   pure?: boolean
   tuple?: boolean
   raises?: boolean
@@ -14,6 +15,32 @@ type Call = {
 }
 type Json = typeof JSON & { rawJSON(text: string): object; isRawJSON(value: unknown): boolean }
 const raw = JSON as Json
+
+// RFC 6901 paths are relative to args. Only an existing safe integer can
+// become a float. Keep the archive ordinary JSON and encode at the last hop.
+export function pythonArguments(args:unknown[], paths?:string[]) {
+  if (paths===undefined) return args
+  if (!Array.isArray(paths) || !paths.length) throw Error()
+  const copy=structuredClone(args)
+  for (const [i,path] of paths.entries()) {
+    if (typeof path!=='string' || !path.startsWith('/') || /~(?![01])/.test(path) ||
+        (i && paths[i-1]>=path)) throw Error()
+    const parts=path.slice(1).split('/')
+    let value:unknown=copy
+    for (const [j,part] of parts.entries()) {
+      const key=part.replaceAll('~1','/').replaceAll('~0','~')
+      if (!object(value) && !Array.isArray(value)) throw Error()
+      if (!Object.hasOwn(value,key) || (Array.isArray(value) && !/^(0|[1-9]\d*)$/.test(key))) throw Error()
+      const parent=value as Record<string,unknown>
+      value=parent[key]
+      if (j===parts.length-1) {
+        if (!Number.isSafeInteger(value)) throw Error()
+        parent[key]=raw.rawJSON(String(value)+'.0')
+      }
+    }
+  }
+  return copy
+}
 
 function parse(line: string) {
   return JSON.parse(line, (_key, v, context?: { source?: string }) => {
@@ -48,7 +75,7 @@ export function pythonSupervisor(id: string, calls: Call[]) {
     kind = 'reading'
   function next() {
     const c = calls[rows.length]
-    return JSON.stringify([c.name, c.member, c.args, !!c.pure, !!c.tuple, c.tupleArgs ?? []]) + '\n'
+    return JSON.stringify([c.name, c.member, pythonArguments(c.args,c.floatArgs), !!c.pure, !!c.tuple, c.tupleArgs ?? []]) + '\n'
   }
   function fail(error: string) {
     kind = error
