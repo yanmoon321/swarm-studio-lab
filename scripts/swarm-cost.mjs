@@ -61,9 +61,11 @@ function journal(run, key) {
       journalId = e.run
     }
     if (e.type === 'active') {
-      if (!count(e.id) || active.has(e.id) || typeof e.name !== 'string' || route(e) !== key)
+      const actual = route(e)
+      if (!count(e.id) || active.has(e.id) || typeof e.name !== 'string' || !e.name ||
+          !actual || (key !== undefined && actual !== key))
         throw Error('Invalid activation or mixed route')
-      active.set(e.id, {name: e.name})
+      active.set(e.id, {name: e.name, key: actual})
       continue
     }
     if (e.type !== 'work' || typeof e.detail !== 'string') continue
@@ -135,23 +137,30 @@ function route(run) {
     ? fields.join('/') : null
 }
 
-function attempt(run) {
-  const key = route(run)
-  if (!key || !(Array.isArray(run.calls) && run.events === undefined ||
-      Array.isArray(run.events) && run.calls === undefined) || !count(run.wallMs) ||
-      typeof run.delivered !== 'boolean' || typeof run.firstPass !== 'boolean' ||
+function outcome(run) {
+  if (!count(run.wallMs) || typeof run.delivered !== 'boolean' || typeof run.firstPass !== 'boolean' ||
       (run.firstPass && !run.delivered)) throw Error('Invalid attempt')
-  const entries = run.events ? journal(run, key) : run.calls.map(c => ({final: decode(c)}))
+  return { delivered: run.delivered, firstPass: run.firstPass, wallMs: run.wallMs }
+}
+
+function callStats(entries) {
   const calls = entries.map(c => c.final)
   const valid = calls.map(tokens)
   const measured = valid.filter(Boolean).length
   const known = valid.map((v, i) => v ?? entries[i].partial).filter(Boolean)
   const contexts = calls.map(context).filter(Boolean)
   const windows = calls.map(windowInfo).filter(Boolean)
-  return { key, delivered: run.delivered, firstPass: run.firstPass, wallMs: run.wallMs,
-    calls: calls.length, measured, usage: total(valid),
+  return { calls: calls.length, measured, usage: total(valid),
     partial: known.length - measured, known: total(known),
     contexts, windows }
+}
+
+function attempt(run) {
+  const key = route(run)
+  if (!key || !(Array.isArray(run.calls) && run.events === undefined ||
+      Array.isArray(run.events) && run.calls === undefined)) throw Error('Invalid attempt')
+  const entries = run.events ? journal(run, key) : run.calls.map(c => ({final: decode(c)}))
+  return { key, ...outcome(run), ...callStats(entries) }
 }
 
 function tails(rows) {
@@ -174,26 +183,104 @@ function pressure(rows) {
   }
 }
 
-function group(rows, rates) {
+function deliveries(rows) {
   const delivered = rows.filter(r => r.delivered).length
   const firstPass = rows.filter(r => r.firstPass).length
+  const wallMs = sum(rows, 'wallMs')
+  if (!count(wallMs)) throw Error('Overflow')
+  return { attempts: rows.length, delivered, firstPass, firstPassRate: ratio(firstPass, rows.length),
+    wallMs, msPerDelivery: ratio(wallMs, delivered), latency: tails(rows) }
+}
+
+function usageStats(rows, rates) {
   const usage = total(rows.map(r => r.usage))
   const cost = estimate(usage, rates)
   const knownUsage = total(rows.map(r => r.known).filter(Boolean))
   const knownCost = estimate(knownUsage, rates)
-  const wallMs = sum(rows, 'wallMs')
-  if (![wallMs, sum(rows, 'calls'), sum(rows, 'measured')].every(count)) throw Error('Overflow')
-  return { key: rows[0].key, attempts: rows.length, delivered, firstPass,
-    firstPassRate: ratio(firstPass, rows.length), calls: sum(rows, 'calls'), measured: sum(rows, 'measured'),
+  const calls = sum(rows, 'calls'), measured = sum(rows, 'measured')
+  if (![calls, measured].every(count)) throw Error('Overflow')
+  return { calls, measured,
     usage, cacheShare: usage ? ratio(usage.cached, usage.input) : null,
-    partial: sum(rows, 'partial'), knownUsage, knownCost,
+    partial: sum(rows, 'partial'), knownUsage, knownCost, cost, context: pressure(rows) }
+}
+
+function group(rows, rates) {
+  // Preserve the serialized shape of existing single-route reports.
+  const { attempts, delivered, firstPass, firstPassRate, wallMs, msPerDelivery, latency } = deliveries(rows)
+  const { calls, measured, usage, cacheShare, partial, knownUsage, knownCost, cost, context } = usageStats(rows, rates)
+  return { key: rows[0].key, attempts, delivered, firstPass, firstPassRate, calls, measured,
+    usage, cacheShare, partial, knownUsage, knownCost,
     knownCostPerDelivery: knownCost === null ? null : ratio(knownCost, delivered),
     cost, costPerDelivery: cost === null ? null : ratio(cost, delivered),
-    wallMs, msPerDelivery: ratio(wallMs, delivered), latency: tails(rows), context: pressure(rows) }
+    wallMs, msPerDelivery, latency, context }
+}
+
+// Without an explicit route, require the original ordered CLI journal. Each
+// attempt contributes to delivery and wall time once, even if a failed run
+// never reached the other platforms. A cut prefix cannot claim success.
+function eventEntries(run, seen) {
+  const events = run.events, first = events[0], last = events.at(-1)
+  if (first?.type !== 'start' || !first.run || first.run !== first.id || seen.has(first.run))
+    throw Error('Missing or duplicate journal')
+  seen.add(first.run)
+  for (const [i, e] of events.entries()) {
+    // The CLI may append a final unnumbered failure after a broken connection.
+    if (i === events.length - 1 && e?.type === 'failed' && e.run === undefined && e.seq === undefined) continue
+    if (!object(e) || typeof e.type !== 'string' || e.run !== first.run || e.seq !== i + 1 ||
+        (i > 0 && e.type === 'start') || (i < events.length - 1 && ['done', 'failed'].includes(e.type)))
+      throw Error('Invalid event sequence')
+  }
+  if (run.delivered && (last.type !== 'done' || (last.status != null && last.status !== 'done')))
+    throw Error('Unconfirmed delivery')
+  return { entries: journal(run), terminal: last.type === 'done' || last.type === 'failed' }
+}
+
+function requestStats(stats) {
+  const knownRequests = stats.contexts.length ? sum(stats.contexts, 'steps') : null
+  if (knownRequests !== null && !count(knownRequests)) throw Error('Overflow')
+  return { knownRequests, requests: stats.contexts.length === stats.calls ? knownRequests : null }
+}
+
+// Prices in a single report must use a common user-specified unit. Keep
+// token counts and cache shares separate across models and providers.
+function eventReport(runs, prices) {
+  const results = deliveries(runs.map(outcome))
+  const seen = new Set(), groups = new Map()
+  let incomplete = 0
+  for (const run of runs) {
+    const {entries, terminal} = eventEntries(run, seen)
+    if (!entries.length || !terminal) incomplete++
+    for (const entry of entries) {
+      if (!groups.has(entry.key)) groups.set(entry.key, [])
+      groups.get(entry.key).push(entry)
+    }
+  }
+  const routes = [...groups.keys()].sort().map(key => {
+    const stats = callStats(groups.get(key))
+    return { key, ...usageStats([stats], prices?.[key]), ...requestStats(stats) }
+  })
+  const complete = (rows, field) => {
+    if (!rows.length || rows.some(row => row[field] === null)) return null
+    const n = sum(rows, field)
+    return Number.isFinite(n) ? n : null
+  }
+  const knownCost = complete(routes.filter(r => r.measured || r.partial), 'knownCost')
+  const cost = incomplete ? null : complete(routes, 'cost')
+  const knownRequests = complete(routes.filter(r => r.knownRequests !== null), 'knownRequests')
+  if (knownRequests !== null && !count(knownRequests)) throw Error('Overflow')
+  const requests = incomplete ? null : complete(routes, 'requests')
+  return { key: 'all-routes', ...results, incomplete, calls: sum(routes, 'calls'),
+    measured: sum(routes, 'measured'), partial: sum(routes, 'partial'), knownRequests, requests,
+    requestsPerDelivery: requests === null ? null : ratio(requests, results.delivered),
+    cost, costPerDelivery: cost === null ? null : ratio(cost, results.delivered),
+    knownCost, knownCostPerDelivery: knownCost === null ? null : ratio(knownCost, results.delivered), routes }
 }
 
 function report(runs, prices) {
   if (!Array.isArray(runs)) throw Error('Expected attempts')
+  if (runs.length && runs.every(r => object(r) && Array.isArray(r.events) &&
+      !['provider', 'model', 'effort', 'calls'].some(k => Object.hasOwn(r, k))))
+    return [eventReport(runs, prices)]
   const groups = new Map()
   for (const run of runs) {
     const row = attempt(run)
