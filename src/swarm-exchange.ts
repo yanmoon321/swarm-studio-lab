@@ -145,7 +145,7 @@ export function exchange(task:Resource, stop:AbortSignal, remaining?:()=>number)
             task.observe({type:'item.completed',item:{type:'agent_message'}})
             task.observe({type:'turn.completed',usage:billed?usage:undefined})
             return {answer:JSON.stringify(result.final),metrics:{...memory.counts(),
-              ...(report?{reviewSections:report.sections,unresolvedSections:report.unresolved}:{})}}
+              ...(report?{reviewSections:report.sections,reviewRequests:report.requests,unresolvedSections:report.unresolved}:{})}}
           }
           if (limit && requests>=129) throw new ReviewFailure('review-budget','未留出最终裁决预算')
           const invoke=async (request:Exchange['action'], part?:{file:string;page:number;pages?:number})=>{

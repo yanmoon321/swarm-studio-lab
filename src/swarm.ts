@@ -974,7 +974,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               if (!reviewFrameBytes && response.metrics.reviewBytes) work({kind:'review',detail:
                 '验收输入已逐次核对 · 自动容量 '+response.metrics.reviewBytes+' B'})
               if (response.metrics.reviewSections) work({kind:'review',detail:
-                '已分段验收源码 · '+response.metrics.reviewSections+' 段 · 未解决 '+response.metrics.unresolvedSections+' 段'})
+                '已分段验收源码 · '+response.metrics.reviewSections+' 段 · 未解决 '+response.metrics.unresolvedSections+
+                ' 段 · 独立请求 '+response.metrics.reviewRequests+' 次'})
             }
             if (batchReview && !response.metrics.reviewBytes) work({kind:'review',detail:
               response.metrics.confirmedReview?'已核对输入投递，执行器未提供分段容量':'执行器未声明完整输入确认，沿用原有全文验收'})
