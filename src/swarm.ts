@@ -498,6 +498,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const deep = review && rules.length > 0
     const inventory = restricted && review && builds ? reviewInventory(!!reviewFrameBytes) : undefined
     const batchReview = acp && windowed && inventory ? inventory.pending : undefined
+    let guardedReview=!!reviewFrameBytes
     if (reviewFrameBytes && call.name==='verifier' && !batchReview) throw Error('未建立受限 ACP 验收')
     const diagnostics: string[] = []
     const required = review ? replay.list() : []
@@ -619,10 +620,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         ledger?.bind(audit.publication,audit.names)
         const omitted = inventory!.bind(audit.names,merged)
         if (omitted.length) lines.push('此次候选未附全部修改后的源码。' +
-          (reviewFrameBytes?'完成独立实测后用 read_changes({}) 检查全部源码。超出输入上限时，逐段独立验收并返回全部分段结论。结合跨文件约束和实测作最终裁决。有缺陷或无法确认时退回或阻塞。':
+          (guardedReview?'完成独立实测后用 read_changes({}) 检查全部源码。超出输入上限时，逐段独立验收并返回全部分段结论。结合跨文件约束和实测作最终裁决。有缺陷或无法确认时退回或阻塞。':
             batchReview?'批准前必须读完以下每个合并文件的全文。可在独立实测后用 read_changes({}) 一次取得尚缺的全部源码，逐项检查后再裁决。也可用 read_source 分批查阅。':
             '批准前必须用 read_source 读完以下每个合并文件的全文（可分批）。') +
-          (windowed && !reviewFrameBytes?'一次一个文件，若返回 pages 则用 page 依次取齐剩余页，页码从 1 开始。':'') +
+          (windowed && !guardedReview?'一次一个文件，若返回 pages 则用 page 依次取齐剩余页，页码从 1 开始。':'') +
           '预备阶段的原文、路径和作者报告不算本轮交付内容。' + JSON.stringify(omitted))
         const tag = '第 ' + audit.turn + ' 轮 · ' + audit.publication.slice(0,24)
         work({kind:'review',detail:'全量写回清单已核对 · ' + audit.names.length + ' 项 · ' + tag})
@@ -952,6 +953,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           const task:Resource = {
             model:route.model!, effort, role:call.name, prompt, tools, batchReview,
             reviewFrameBytes:batchReview ? reviewFrameBytes : undefined,
+            guardReview:batchReview ? ()=>{guardedReview=true;inventory!.requireDelivery()} : undefined,
             schema:coordinator ? planning : deep ? reviewSchema : concise ? completion : reply,
             sample:meter?.sample,
             observe:row => receive!(JSON.stringify(row) + '\n'),
@@ -966,12 +968,16 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               meter?.spawned()
             })
             stdout=response.answer
-            if (task.reviewFrameBytes) {
+            if (response.metrics.confirmedReview) {
               const delivery=JSON.parse(stdout)
               if (!delivery.blocked && !delivery.to?.length) inventory!.confirmDelivery()
+              if (!reviewFrameBytes && response.metrics.reviewBytes) work({kind:'review',detail:
+                '验收输入已逐次核对 · 自动容量 '+response.metrics.reviewBytes+' B'})
               if (response.metrics.reviewSections) work({kind:'review',detail:
                 '已分段验收源码 · '+response.metrics.reviewSections+' 段 · 未解决 '+response.metrics.unresolvedSections+' 段'})
             }
+            if (batchReview && !response.metrics.reviewBytes) work({kind:'review',detail:
+              response.metrics.confirmedReview?'已核对输入投递，执行器未提供分段容量':'执行器未声明完整输入确认，沿用原有全文验收'})
             if(meter && response.metrics.references) work({kind:'run',detail:
               'ACP 重复观测累计引用 '+response.metrics.references+' 次，模型输入正文减少 '+response.metrics.referenceBytes+' B'})
             if(meter && response.metrics.deltaFrames) work({kind:'run',detail:

@@ -5,15 +5,52 @@ import type { Exchange, Frame } from './swarm-observations.js'
 // Opt-in contract with a trusted bridge. A delta ACK certifies transport
 // reconstruction only. This separate receipt must cover the model input.
 export const reviewInput = 'swarm-studio/review-input-v1'
+export const reviewCapacity = 'swarm-studio/review-capacity-v1'
 const hash = (text:string) => createHash('sha256').update(text).digest('hex')
-export function reviewInputReceipt(deliveredText:string, truncated:boolean) {
+export function reviewInputReceipt(deliveredText:string, truncated:boolean, nextInputBytes?:number) {
   if (truncated !== false) throw Error('验收输入不完整')
-  return {[reviewInput]:{sha256:hash(deliveredText),truncated:false}}
+  return {[reviewInput]:{sha256:hash(deliveredText),truncated:false,
+    ...(nextInputBytes===undefined?{}:{nextInputBytes})}}
 }
 export function checkReviewInput(frame:Frame, meta?:Record<string,unknown>|null) {
-  const receipt=meta?.[reviewInput] as {sha256?:unknown;truncated?:unknown}|undefined
+  const receipt=meta?.[reviewInput] as {sha256?:unknown;truncated?:unknown;nextInputBytes?:unknown}|undefined
   if (receipt?.truncated!==false || receipt.sha256!==hash(JSON.stringify(frame)))
     throw Error('未确认验收输入完整送达')
+  return receipt.nextInputBytes
+}
+
+// Only a verified input receipt can update the safe budget for subsequent
+// fresh sessions. Never convert usage_update tokens into a byte allowance.
+export function reviewBudget(model:string,effort:string,manual?:number) {
+  const ceiling=manual===undefined?8388608:reviewLimit(String(manual))
+  let routeLimit=ceiling, nextLimit=ceiling, declared=false, reported=false
+  function bytes(n:unknown) {
+    if (typeof n!=='number' || !Number.isSafeInteger(n) || n<=0)
+      throw new ReviewFailure('review-budget','无效的验收容量')
+    return Math.min(ceiling,n)
+  }
+  return {
+    connect(meta?:Record<string,unknown>|null) {
+      const offers=meta?.[reviewCapacity]
+      const list=offers===undefined?[]:z.array(z.object({
+        model:z.string().min(1),effort:z.string().min(1),inputBytes:z.number().int().positive(),
+      })).max(512).parse(offers)
+      const selected=list.filter(row=>row.model===model && row.effort===effort)
+      if (selected.length>1 || (declared && !selected.length))
+        throw new ReviewFailure('review-budget','验收容量丢失或冲突')
+      if (selected.length) {
+        declared=true
+        routeLimit=bytes(selected[0].inputBytes)
+      }
+    },
+    update(next:unknown) {
+      if (next===undefined) return
+      nextLimit=bytes(next)
+      reported=true
+    },
+    get known(){return declared || reported || manual!==undefined},
+    limit:()=>Math.min(routeLimit,nextLimit),
+  }
 }
 
 export function reviewLimit(value:string) {
@@ -63,7 +100,7 @@ function nextEnd(body:string,start:number,space:number) {
 // Each section uses a fresh ACP session with a constant read-only prefix.
 // No verdict inherits a sibling's reasoning, tools or source. The main
 // verifier receives every verdict, never a recursively shortened summary.
-export async function reviewSections(base:Frame, sources:Map<string,string>, limit:number,
+export async function reviewSections(base:Frame, sources:Map<string,string>, limit:number|(()=>number),
   ask:(frame:Frame)=>Promise<unknown>) {
   const common={...base,prompt:base.prompt+'\n'+guidance,tools:[],schema}
   const overhead=frameBytes(common)
@@ -80,7 +117,7 @@ export async function reviewSections(base:Frame, sources:Map<string,string>, lim
         action:{tool:'read_changes',input:{}},
         observation:JSON.stringify({file,start,end,total:body.length})+'\n'+text+'\n'+id,
       })
-      const space=limit-overhead-Buffer.byteLength(JSON.stringify(row(body.length,'')))-2
+      const space=(typeof limit==='number'?limit:limit())-overhead-Buffer.byteLength(JSON.stringify(row(body.length,'')))-2
       if (space<4096) throw new ReviewFailure('review-budget','验收固定证据超出分段预算')
       const end=nextEnd(body,start,space)
       if (body.length && end<=covered) throw Error('验收片段无法前进')

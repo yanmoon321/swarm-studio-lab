@@ -146,6 +146,9 @@ export function reviewInventory(requireDelivery=false) {
       if (!bound) throw Error('尚未取得合并清单')
       return [...missing]
     },
+    requireDelivery() {
+      delivered=false
+    },
     confirmDelivery() {
       if (!bound || missing.size) throw Error('验收交付清单不完整')
       delivered=true

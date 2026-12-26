@@ -9,7 +9,7 @@ import { openAcp } from './models.js'
 import { stopTree } from './runtime.js'
 import { exchange, type Resource } from './swarm-exchange.js'
 import { frameDelta, frameSender, frameText } from './swarm-delta.js'
-import { checkReviewInput, ReviewFailure, reviewInput } from './swarm-review-window.js'
+import { checkReviewInput, frameBytes, reviewBudget, ReviewFailure, reviewInput } from './swarm-review-window.js'
 
 type Config = SessionConfigOption[]
 const denied = () => Error('ACP 未确认工具隔离、会话、模型或推理档位')
@@ -45,7 +45,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
   const sessions=new Set<string>()
   let active='', buffer='',valid=true
   let currentWindow:{used:number;size:number}|undefined
-  const bounded=task.reviewFrameBytes!==undefined
+  let bounded=task.reviewFrameBytes!==undefined
   let phase='spawn', step=0
   type Peer = Awaited<ReturnType<typeof openAcp>>
   function launch() {
@@ -123,7 +123,16 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
   try {
     processPeer=launch()
     let peer=await processPeer.start()
-    const run=exchange(task,stop)
+    const meta=peer.init.agentCapabilities?._meta
+    const automatic=!!task.batchReview && meta?.[reviewInput]===true
+    bounded ||= automatic
+    const budget=bounded?reviewBudget(task.model,task.effort,task.reviewFrameBytes):undefined
+    if (budget) {
+      phase='review-capacity'
+      budget.connect(meta)
+      task.guardReview?.()
+    }
+    const run=exchange(task,stop,budget?.limit)
     const output=await run.run(async frame=>{
       // Never retry a request. Only a new frame following an acknowledged
       // close and a clean exit can start a fresh, fully attested peer.
@@ -140,6 +149,9 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         processPeer=launch()
         peer=await processPeer.start()
         sender=undefined
+        phase='review-capacity'
+        budget?.connect(peer.init.agentCapabilities?._meta)
+        if (budget && frameBytes(frame)>budget.limit()) throw new ReviewFailure('review-budget','重连后的验收容量不足')
       }
       acknowledged=false
       const {connection:{agent:ctx},init,methods}=peer
@@ -192,7 +204,7 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         if(!valid||!buffer||result.stopReason!=='end_turn') throw denied()
         if (bounded) {
           phase='review-input'
-          checkReviewInput(frame,result._meta)
+          budget!.update(checkReviewInput(frame,result._meta))
         }
         if (encoded?.target) {
           if (result._meta?.[frameDelta]!==encoded.target) throw denied()
@@ -219,7 +231,8 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         buffer=''
       }
     })
-    return { ...output, metrics:{...output.metrics, deltaFrames, deltaTextBytesSaved} }
+    return { ...output, metrics:{...output.metrics, deltaFrames, deltaTextBytesSaved,
+      ...(budget?{confirmedReview:true,reviewBytes:budget.known?budget.limit():undefined}:{})} }
   } catch (error) {
     stop.throwIfAborted()
     if (bounded && error instanceof ReviewFailure) phase=error.phase

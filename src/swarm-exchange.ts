@@ -21,6 +21,7 @@ export type Resource = {
   dedupe?: boolean
   batchReview?: () => string[]
   reviewFrameBytes?: number
+  guardReview?: () => void
   protect?: readonly string[]
   sample?: Sample
   observe(row: object): void
@@ -74,7 +75,7 @@ function reviewPage(value:string,file:string,page:number,pages?:number) {
   return {pages:data.pages as number,observation:'Source page '+page+'/'+data.pages+'\n'+data.text}
 }
 
-export function exchange(task:Resource, stop:AbortSignal) {
+export function exchange(task:Resource, stop:AbortSignal, remaining?:()=>number) {
   const memory=observations({author:!!task.writer,repair:task.repair,protect:task.protect,dedupe:task.dedupe})
   const tools = new Map(task.tools.map(t=>[t.name,t]))
   if (tools.size !== task.tools.length || tools.has('read_observation') || tools.has('read_changes')) throw Error('重复的受限工具')
@@ -85,8 +86,10 @@ export function exchange(task:Resource, stop:AbortSignal) {
   })
   const available = [...tools.values()].map(({name,description,inputSchema})=>({name,description,inputSchema}))
   const pending=task.batchReview
-  const limit=task.reviewFrameBytes
-  if (limit!==undefined && (!pending || reviewLimit(String(limit))!==limit)) throw Error('需要受限大文件验收')
+  const manual=task.reviewFrameBytes
+  if (manual!==undefined && reviewLimit(String(manual))!==manual) throw Error('无效的验收输入上限')
+  const limit=remaining ?? (manual!==undefined?()=>manual:undefined)
+  if (limit && !pending) throw Error('需要受限大文件验收')
   if (pending) {
     if (task.role!=='verifier' || task.writer || !tools.has('read_source')) throw Error('仅受限验收可批量读取合并源码')
     available.push({name:'read_changes',inputSchema:{type:'object',properties:{},additionalProperties:false},
@@ -107,7 +110,7 @@ export function exchange(task:Resource, stop:AbortSignal) {
       async function request(frame:Frame) {
         stop.throwIfAborted()
         if (++requests>129) throw Error('超出本轮交互预算')
-        if (limit && frameBytes(frame)>limit) throw new ReviewFailure('review-budget','验收提示超出输入预算')
+        if (limit && frameBytes(frame)>limit()) throw new ReviewFailure('review-budget','验收提示超出输入预算')
         const answer=await ask(frame,stop)
         stop.throwIfAborted()
         if (!answer.usage) billed=false
@@ -174,7 +177,7 @@ export function exchange(task:Resource, stop:AbortSignal) {
             if (pending().length) throw Error('缺少合并后实际变更文件的完整读取凭据')
             if (limit) {
               const history=memory.view()
-              if (frameBytes({...message,history})>limit) {
+              if (frameBytes({...message,history})>limit()) {
                 const offset=message.history.length
                 const sources=new Map<string,string>()
                 for (const {action,observation} of history.slice(offset)) {
