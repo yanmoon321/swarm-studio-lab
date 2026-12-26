@@ -7,7 +7,7 @@ import { file, hash, meta, runtimeDir } from './workspace.js'
 import { generatedGuide } from './managed-instructions.js'
 import { bundledSkills } from './skills.js'
 import { sourceBundle, sourcePath, sourceView } from './swarm-work.js'
-import { sourceOpening } from './swarm-source.js'
+import { literalExamples, sourceOpening } from './swarm-source.js'
 
 // Git normally inherits the invoking repository's index and object directories
 // when launched from a hook. No such paths should reach an isolated checkout.
@@ -196,6 +196,7 @@ export function planView(root: string, document: string, mapHints?: string, scop
   const { version, view, files, full } = initial
   return {
     view, files, windowed:!!full,
+    literalExamples:()=>full && mapHints ? literalExamples(JSON.parse(full),mapHints,view) : '',
     note: mapHints !== undefined
       ? '仅列出已跟踪源码中 ' + files.length + '/' + initial.eligible + ' 个符合筛选条件的文件。不含配置、项目指引及忽略项，仍须遵循项目指引，缺失处自行补查。'
       : initial.guide ? '已核对原装 AGENTS.md 和配套技能，与本机包一致，下文所有清单均排除这些文件。仍须遵循适用的项目指引，按需查阅。' : '',

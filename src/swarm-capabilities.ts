@@ -9,7 +9,7 @@ import { sandboxRun } from './swarm-sandbox.js'
 import { RegisteredChecksError, variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
 import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
-import { SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
+import { literalExamples, SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
 import type { Capability } from './swarm-exchange.js'
 
 type ExampleResult = {
@@ -30,7 +30,7 @@ type Grants = {
   privateDir: string
   checkRead?: () => void
   received?: (names: readonly string[]) => void
-  windows?: {hints:string; planning?:boolean; attach?:(text:string)=>void}
+  windows?: {hints:string; planning?:boolean; attach?:(text:string,examples:string)=>void}
   inspect?: (index: number) => string
   prepareCases?: boolean
   deriveCases?: boolean
@@ -397,7 +397,10 @@ export function capabilities(g: Grants) {
   )
   if (!granted.size) return tools
   const initial = new Map(retrieve([...granted]))
-  if (windows) g.windows?.attach?.(windows.open([...initial]))
+  if (windows && g.windows?.attach) {
+    const packet=windows.open([...initial])
+    g.windows.attach(packet,literalExamples([...initial],g.windows.hints,packet))
+  }
   let testing = false
   let checking = false
   let savedChecks = false

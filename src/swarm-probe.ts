@@ -256,6 +256,7 @@ export function probeGuide(exact: boolean, relay = false, native?: string, pytho
   if (python && native) return native +
     'module 为已交付的 .py 文件相对路径，member 必填公开顶层函数名，args 为位置参数数组。expect 按点路径严格断言 JSON 值，空键为完整返回。列表可按数字下标或 length 检查。' +
     '需要元组实参时，derive_cases 中直接写 Python 元组，JSON 补测用 tupleArgs 标出 args 中需转为元组的下标（从 0 起严格递增）。不支持嵌套元组。' +
+    '沙箱要求 JSON 字符串可无损编码为 UTF-8，含代理码点的 Python 字符串不能作为期望或返回值。不可按宿主字符串长度推断 Python 码点数。' +
     '超出安全范围的整数须逐叶用 {"$int":"十进制"}，可嵌套在完整数组或对象中。可选 keys 为全部顶层键。pure:true 验证输入未改且副本重跑一致。' +
     '例 {"module":"service.py","member":"run","args":[{}],"expect":{"count":0}}。预期抛出内置异常时加 raises:true 并用 expect:{"":"ValueError"}。' +
     '同进程按原顺序实测，每批 1 至 16 例、最多 32 KiB。失败不能用后续成功抵消，按序号定向退回或报告受阻，勿复述内部路径或标记。'
