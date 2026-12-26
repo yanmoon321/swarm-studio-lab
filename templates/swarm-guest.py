@@ -26,8 +26,14 @@ def encode(obj):
         if type(value) is list:
             stack.extend(value)
         elif type(value) is dict and all(type(k) is str for k in value):
+            for key in value:
+                key.encode('utf-8')
             stack.extend(value.values())
-        elif type(value) not in (str, int, float, bool, type(None)):
+        elif type(value) is str:
+            # ASCII JSON would silently merge two Python surrogate code
+            # points into a single scalar on the receiving side.
+            value.encode('utf-8')
+        elif type(value) not in (int, float, bool, type(None)):
             raise ValueError('not JSON')
     return dumps(obj, allow_nan=False, separators=(',', ':'), sort_keys=True)
 

@@ -19,7 +19,7 @@ export function caseBuilder(base:string,language:'node'|'python',accept:(value:u
         const cmd=python ? ['python3','-I','-B','-S','-'] :
           ['node','--permission','--no-warnings','--input-type=module','-']
         const emit=python
-          ? '\nimport json as _json\nprint(_json.dumps(cases,allow_nan=False,separators=(",",":")))\n'
+          ? '\nimport json as _json\n_json.dumps(cases,ensure_ascii=False,allow_nan=False).encode("utf-8")\nprint(_json.dumps(cases,allow_nan=False,separators=(",",":")))\n'
           : '\n;console.log(JSON.stringify(cases,(_,v)=>typeof v==="bigint"?String(v):v))\n'
         const result=await sandboxRun(dir,cmd,12000,signal,program+'\n'+emit,65536)
         signal.throwIfAborted()

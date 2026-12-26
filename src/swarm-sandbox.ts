@@ -594,17 +594,22 @@ export function draftChecks(
   owns: readonly string[],
   limit: number,
   work: (row: Work) => void,
-  dependencies: NodeDependencies,
+  dependencies: NodeDependencies | undefined,
   wide=false,
 ) {
-  if (!commands.length || !commands.every((c) => c === 'vitest run' || /^(?:npx )?tsc --noEmit$/.test(c)))
-    return
+  const standard = !dependencies && commands.length===1 &&
+    (commands[0]==='python3 -m unittest' || commands[0]==='node --test')
+  if (!standard && (!dependencies || !commands.length ||
+      !commands.every(c => c==='vitest run' || /^(?:npx )?tsc --noEmit$/.test(c)))) return
   let checked: string | undefined
+  let started = false
+  let firstFailure: {command:string;code:number;failure:string} | undefined
   function fingerprint() {
     const view = sourceBundle(root, [...owns],wide)
     return view && hash(view)
   }
   async function run(signal: AbortSignal) {
+    started = true
     checked = undefined
     const start = fingerprint()
     const list = new Map<string, number>()
@@ -624,6 +629,20 @@ export function draftChecks(
       },
       dependencies,
       (name, detail) => {
+        // Only fixed labels cross into the writer's context. Never forward
+        // test paths, arbitrary error messages, values or traceback source.
+        if (standard) {
+          // sandboxChecks already bounded and redacted this output for
+          // the verifier. Do not put it on the board or in tool results.
+          const code=list.get(name)
+          if (code) firstFailure ??= {command:name,code,failure:detail}
+          if (/\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}/.test(detail))
+            diagnostics.push('Unicode · 诊断含 UTF-16 代理对转义，核对实际字符串的码点和长度')
+          const types = ['AssertionError','TypeError','ValueError','IndexError','KeyError','SyntaxError',
+            'ReferenceError','RangeError','AttributeError','ImportError','ModuleNotFoundError','UnicodeError']
+          for (const type of types) if (detail.includes(type+':')) diagnostics.push(type)
+          return
+        }
         // Do not relay project logs. Permit only bounded numeric type-check
         // diagnostics with exact path membership in the writer's scope.
         if (name === 'vitest run') return
@@ -636,6 +655,8 @@ export function draftChecks(
   }
   return {
     run,
+    started: () => started,
+    priorFailure: () => firstFailure,
     invalidate: () => {
       checked = undefined
     },

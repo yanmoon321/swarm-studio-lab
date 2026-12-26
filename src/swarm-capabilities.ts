@@ -40,6 +40,7 @@ type Grants = {
   examples?: (root:string, signal:AbortSignal) => Promise<ExampleResult>
   prepareChecks?: (rows:unknown) => () => void
   otherContracts?: () => string
+  preflight?: (signal:AbortSignal) => Promise<{exits:Record<string,number>;diagnostics:string[]}>
   draft?: {
     run: (signal: AbortSignal) => Promise<unknown>
     invalidate: () => void
@@ -318,6 +319,8 @@ export function capabilities(g: Grants) {
     throw Error('边界补测仅供具有公开契约的作者使用')
   if (g.otherContracts && (!g.examples || !g.prepareChecks || g.draft))
     throw Error('仅可补读已绑定的作者公开契约')
+  if (g.preflight && (g.draft || g.overlay || !granted.size || g.early || g.assert))
+    throw Error('仅单作者可在写后预检集成命令')
   if ((g.overlay || g.examples) && (!granted.size || g.assert || g.early))
     throw Error('仅开发者可使用上游快照或公开接口自测')
   const retrieve = (names: string[]) => {
@@ -379,6 +382,7 @@ export function capabilities(g: Grants) {
   const initial = new Map(retrieve([...granted]))
   if (windows) g.windows?.attach?.(windows.open([...initial]))
   let testing = false
+  let checking = false
   let savedChecks = false
   const source = string.min(1).max(32768)
   let lastScript: string | undefined
@@ -410,7 +414,7 @@ export function capabilities(g: Grants) {
       async (input, signal) => {
         const { edits } = input
         const checks = 'checks' in input ? input.checks : undefined
-        if (testing || g.draft?.busy?.()) throw Error('自测进行中，不能改动源码')
+        if (checking || testing || g.draft?.busy?.()) throw Error('自测进行中，不能改动源码')
         const names = edits.map((e) => e.file)
         if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
           throw Error('越界或重复修改')
@@ -468,7 +472,22 @@ export function capabilities(g: Grants) {
         // Complete typed edits have all inputs to run their public examples.
         // Never turn a partial write or a prior script failure into a receipt.
         const fullContract = g.prepareChecks && lastScript === undefined && names.length === granted.size
-        if (savedChecks || script !== undefined || fullContract)
+        const runSelf = savedChecks || script !== undefined || fullContract
+        if (g.preflight) {
+          // The integration command runs in the full isolated writer tree.
+          // Author scripts still get only the separate, selected snapshot.
+          checking = true
+          try {
+            const [integration,local] = await Promise.allSettled([
+              g.preflight(signal), runSelf ? selftest(signal,script) : undefined,
+            ])
+            signal.throwIfAborted()
+            if (integration.status==='rejected') throw integration.reason
+            if (local.status==='rejected') throw local.reason
+            return JSON.stringify({applied:true,files:names,...local.value,publicTests:integration.value})
+          } finally { checking = false }
+        }
+        if (runSelf)
           return JSON.stringify({ applied:true, files:names, ...await selftest(signal,script) })
         if (!g.draft) return JSON.stringify({ applied: true, files: names })
         testing = true
@@ -498,7 +517,7 @@ export function capabilities(g: Grants) {
       async (input, signal) => {
         const { reuse, before, after } = input
         const checks = 'checks' in input ? input.checks : undefined
-        if (testing) throw Error('同一作者不能并发执行两个自测')
+        if (checking || testing) throw Error('同一作者不能并发执行两个自测')
         let script = selectScript(input.script, reuse)
         if (reuse && script !== undefined) {
           if ((before === undefined) !== (after === undefined)) throw Error('须指定一组替换')
