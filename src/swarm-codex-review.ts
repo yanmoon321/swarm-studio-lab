@@ -22,6 +22,16 @@ function receipt(text:string,code:string,at=Math.floor(text.length/2)) {
 function sourcePacket(sources:Map<string,string>,code:string) {
   const rows=[...sources]
   const widths=rows.map(([,text])=>JSON.stringify(text).length-2)
+  // One file needs no separator between files. Keep its original escapes
+  // and line endings when quoting would add a large second layer. A reserved
+  // marker in the source or path always selects the unambiguous JSON form.
+  if (rows.length===1) {
+    const [file,body]=rows[0]
+    if (widths[0]-body.length>=4096 && !body.includes('<<<reviewReceipt:') && !file.includes('<<<reviewReceipt:')) {
+      const {first,last}=receipt(body,code)
+      return 'Raw source '+JSON.stringify(file)+'\n'+first+'<<<reviewReceipt:'+code+'>>>'+last
+    }
+  }
   let remaining=Math.floor(widths.reduce((sum,n)=>sum+n,0)/2)
   let index=0
   while (remaining>widths[index]) remaining-=widths[index++]
@@ -57,6 +67,7 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
   }
   const tools:Capability[]=task.tools.map(t=>({...t,async invoke(input,signal){
     if(reading)throw invalid()
+    if (details) details.afterRead++
     const text=await t.invoke(input,signal)
     count(Buffer.byteLength(text))
     history.push({action:{tool:t.name,input:input as Record<string,unknown>},observation:text})
@@ -65,7 +76,7 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
   tools.push({
     name:'read_changes',
     description:'After independent checks, read all outstanding post-merge [file,source] pairs or a section report. '+
-      'One source or the report has first, reviewReceipt and last. Join first and last exactly. Return reviewReceipt in the final answer.',
+      'Join first and last, or in Raw source remove only the <<<reviewReceipt:CODE>>> marker. Return reviewReceipt in the final answer.',
     inputSchema:{type:'object',properties:{},additionalProperties:false},
     async invoke(input,signal){
       if (reading || details || !input || typeof input!=='object' || Array.isArray(input) ||
@@ -135,7 +146,7 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
         }
         if (Buffer.byteLength(text)>room()) throw budget()
         toolBytes+=bytes
-        details={window,sections,requests,unresolved,readBytes:Buffer.byteLength(text)}
+        details={window,sections,requests,unresolved,readBytes:Buffer.byteLength(text),afterRead:0}
         return text
       } finally {reading=false}
     }
@@ -143,7 +154,7 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
   const schema=task.schema as {properties:object;required:string[]}
   const main:Resource={
     ...task,tools,
-    prompt:task.prompt+'\n验收合并清单要求补读时，完成独立实测后单独调用 read_changes({})。返回 [文件,源码] 数组或分段报告，其中一份源码或报告分成 first 与 last，原样拼接。'+
+    prompt:task.prompt+'\n验收合并清单要求补读时，完成独立实测后单独调用 read_changes({})。返回数组或分段报告时原样拼接 first 与 last。Raw source 格式首行是文件名，余下为原文，只移除中间的 <<<reviewReceipt:编号>>>。'+
       '逐项核对全文或分段发现及跨文件依赖。终答 reviewReceipt 原样填写工具返回的同名编号，未调用时填空字符串。未解决项必须退回或阻塞。',
     schema:{...schema,properties:{...schema.properties,reviewReceipt:{type:'string'}},
       required:[...schema.required,'reviewReceipt']},

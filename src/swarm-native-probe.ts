@@ -9,7 +9,7 @@ import type { NodeDependencies } from './swarm-deps.js'
 import type { IntegerTarget, ProbeDiagnostic } from './swarm-probe.js'
 import { safeMessage, safeRelativePath } from './swarm-work.js'
 
-type Spec = {module: string; member?: string; args: unknown[]; expect: Record<string,unknown>; keys?: string[]; pure?: boolean; raises?: boolean}
+type Spec = {module: string; member?: string; args: unknown[]; tupleArgs?:number[]; expect: Record<string,unknown>; keys?: string[]; pure?: boolean; raises?: boolean}
 type Row = { keys: unknown; result: [string,string][] }
 
 export function jsModule(name: string) {
@@ -31,6 +31,9 @@ function valid(item: Spec, modules: Set<string>, exact: boolean, python: boolean
   if (!item.expect || typeof item.expect !== 'object' || Array.isArray(item.expect) ||
       Object.keys(item.expect).length < 1 || Object.keys(item.expect).length > 32) return 'expectation'
   if (item.raises !== undefined && (!python || typeof item.raises !== 'boolean')) return 'format'
+  if (item.tupleArgs!==undefined && (!python || !Array.isArray(item.tupleArgs) || !item.tupleArgs.length ||
+    item.tupleArgs.some((n,i,a)=>!Number.isSafeInteger(n) || n<0 || (i>0 && a[i-1]>=n) ||
+      !Array.isArray(item.args[n])))) return 'format'
   if (python) {
     if (!item.member || !/^[a-zA-Z]\w*$/.test(item.member)) return 'module'
     if (item.raises && (item.keys || Object.keys(item.expect).length !== 1 ||
@@ -80,7 +83,7 @@ function readValue(pair: unknown, exact: boolean) {
 export function nativeProbe(root: string, allowed: string[], targets: IntegerTarget[], archive: unknown[],
   report: (pass: boolean, error?: ProbeDiagnostic) => void, deadlineMs: number, parent: AbortSignal,
   dependencies?: NodeDependencies, language = 'node',
-  options:{publicInputs?:readonly Pick<Spec,'module'|'member'|'args'>[]; jsonOnly?:boolean;
+  options:{publicInputs?:readonly Pick<Spec,'module'|'member'|'args'|'tupleArgs'>[]; jsonOnly?:boolean;
     entries?:readonly {module:string;member:string;tuple:boolean}[]} = {}) {
   if (language !== 'node' && language !== 'python') throw Error('不支持的独立断言语言')
   const python = language === 'python'
@@ -128,10 +131,10 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
       }
     } catch { return fail('format') }
     const fresh = cases.map(s => !prior.some(old => old.module === s.module &&
-      old.member === s.member && equal(old.args, s.args)))
+      old.member === s.member && equal(old.args, s.args) && equal(old.tupleArgs,s.tupleArgs)))
     const id = randomUUID()
-    const calls = cases.map(({module:name,member,args,expect,pure,keys,raises}) =>
-      ({ name, member, args, fields:Object.keys(expect), pure, shape:!!keys, raises, tuple:endpoint(name,member)?.tuple }))
+    const calls = cases.map(({module:name,member,args,tupleArgs,expect,pure,keys,raises}) =>
+      ({ name, member, args, tupleArgs, fields:Object.keys(expect), pure, shape:!!keys, raises, tuple:endpoint(name,member)?.tuple }))
     const command = python ? ['python3','-I','-B','-S','-c',guest] : ['node','--permission','--allow-fs-read=/work','--no-warnings',
       ...(dependencies ? ['--allow-fs-read=/node_modules'] : []),
       '--frozen-intrinsics','--max-old-space-size=512','-e', guest]
@@ -182,16 +185,19 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
     count += cases.length
     report(true)
     for (const [i,call] of calls.entries()) {
-      receipts.push(JSON.stringify({index:start+i, module:call.name, member:call.member, args:call.args,
+      receipts.push(JSON.stringify({index:start+i, module:call.name, member:call.member, args:call.args, tupleArgs:call.tupleArgs,
         fields:call.fields, pure:!!call.pure, raises:!!call.raises, matched:true}))
       evidence.push(fresh[i] ? {
         module:call.name,
         method:'独立断言 #' + (start+i) + ' · ' + call.args.length + ' 个实参 · ' +
+          (call.tupleArgs ? call.tupleArgs.length+' 个元组实参 · ' : '') +
           (call.raises ? '异常类型匹配' : call.fields.length + ' 项返回值匹配') +
           (call.pure ? ' · 核对输入不变' : ''),
       } : undefined)
     }
+    const tupleArguments=calls.reduce((n,c)=>n+(c.tupleArgs?.length ?? 0),0)
     return {passed:true, count:cases.length, first:start, last:count, arities:calls.map(c=>c.args.length),
+      ...(tupleArguments ? {tupleArguments} : {}),
       outstanding:[...missing.values()]}
   }
   return {

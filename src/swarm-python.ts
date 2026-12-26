@@ -5,6 +5,7 @@ type Call = {
   name: string
   member?: string
   args: unknown[]
+  tupleArgs?: number[]
   pure?: boolean
   tuple?: boolean
   raises?: boolean
@@ -47,7 +48,7 @@ export function pythonSupervisor(id: string, calls: Call[]) {
     kind = 'reading'
   function next() {
     const c = calls[rows.length]
-    return JSON.stringify([c.name, c.member, c.args, !!c.pure, !!c.tuple]) + '\n'
+    return JSON.stringify([c.name, c.member, c.args, !!c.pure, !!c.tuple, c.tupleArgs ?? []]) + '\n'
   }
   function fail(error: string) {
     kind = error

@@ -228,7 +228,8 @@ export function capabilities(g: Grants) {
     expect: z.record(string, z.unknown()),
     keys: z.array(string).optional(),
     pure: z.boolean().optional(),
-    ...(g.language === 'python' ? { raises: z.boolean().optional() } : {}),
+    ...(g.language === 'python' ? { raises: z.boolean().optional(),
+      tupleArgs:z.array(z.number().int().nonnegative()).min(1).optional() } : {}),
   })
   // Never run an early plan on the candidate, share it with the developer, or accept it as
   // evidence. The verifier receives the full merge before a separate assertion

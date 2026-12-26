@@ -543,7 +543,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       const result = await native.submit(json,signal)
       const row = JSON.parse(result)
       ledger?.sample(row)
-      if (row.passed) work({kind:'result',detail:'独立样本 · ' + row.count + ' 例通过 · ' + (Date.now()-start) + ' ms'})
+      if (row.passed) work({kind:'result',detail:'独立样本 · ' + row.count + ' 例通过 · ' + (Date.now()-start) + ' ms'+
+        (row.tupleArguments ? ' · '+row.tupleArguments+' 个元组实参' : '')})
       return instrumented ? scope.gate!.submitted(result) : result
     })
     if (probe && !codex) {
@@ -1002,7 +1003,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               inventory!.confirmDelivery()
               work({kind:'review',detail:'Codex 验收窗口 '+details.window+' tokens · '+
                 (details.sections?'已分段验收源码 · '+details.sections+' 段 · 未解决 '+details.unresolved+
-                  ' 段 · 独立请求 '+details.requests+' 次':'整批读取已核对')+' · read_changes '+details.readBytes+' B'})
+                  ' 段 · 独立请求 '+details.requests+' 次':'整批读取已核对')+' · read_changes '+details.readBytes+' B'+
+                  ' · 阅后工具 '+details.afterRead+' 次'})
             } : undefined,
             reviewFrameBytes:batchReview ? reviewFrameBytes : undefined,
             guardReview:batchReview ? ()=>{guardedReview=true;inventory!.requireDelivery()} : undefined,

@@ -39,7 +39,7 @@ def encode(obj):
 
 
 def run(command):
-    name, member, args, pure, as_tuple = command
+    name, member, args, pure, as_tuple, tuple_args = command
     filename = os.path.join(root, *name.split('/'))
     if os.path.realpath(filename) != filename or not os.path.isfile(filename):
         raise ValueError('path')
@@ -50,8 +50,13 @@ def run(command):
     if not callable(target):
         raise TypeError('entry')
     def invoke(values):
+        # Do not mutate the JSON snapshot used for the purity check. Nested
+        # mutable values remain shared with that snapshot during each call.
+        positional = values.copy()
+        for index in tuple_args:
+            positional[index] = tuple(values[index])
         try:
-            result = target(*values)
+            result = target(*positional)
         except Exception as e:
             if type(e).__module__ != 'builtins':
                 raise
