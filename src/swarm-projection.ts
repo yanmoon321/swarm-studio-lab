@@ -6,7 +6,8 @@ import { sourcePath } from './swarm-work.js'
 // A restricted thread has no shell or Git. Give each author private copies
 // only of the files the host tools can use. The original manifest and full
 // integration checkout stay private to the coordinator.
-export type Projection = { files: readonly string[]; document: string }
+// null denotes an immutable goal already on the board. It is never a path.
+export type Projection = { files: readonly string[]; document: string | null }
 
 const maxSources = 12
 
@@ -20,10 +21,10 @@ export function project(seed: string, destinations: string[], access: Projection
   digest: (root: string, name: string) => string, identity: (root: string) => string) {
   const { files, document } = access
   if (!files.length || files.length > maxSources || !files.every(sourcePath) ||
-      !/^[\p{L}\p{N}_. /-]+\.md$/iu.test(document) ||
-      document.split('/').some(x => !x || x.startsWith('.') || x.trim() !== x))
+      (document !== null && (typeof document !== 'string' || !/^[\p{L}\p{N}_. /-]+\.md$/iu.test(document) ||
+        document.split('/').some(x => !x || x.startsWith('.') || x.trim() !== x))))
     throw Error('作者投影缺少有效的需求与源码清单')
-  const names = [...files, document]
+  const names = document === null ? [...files] : [...files, document]
   if (new Set(names.map(x => x.toLowerCase())).size !== names.length) throw Error('作者投影路径重复')
   const dirs = new Set<string>()
   const pinned = new Map<string,Map<string,string>>()

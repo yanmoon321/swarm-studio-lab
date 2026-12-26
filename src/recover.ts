@@ -142,6 +142,6 @@ const board = [
   ...messages.slice(-16),
   ...(note ? ['用户补充 ' + JSON.stringify(note)] : []),
 ].join('\n')
-const context = restoreContext(r.root, path.join(r.state, 'swarm', sourceId), source)
+const context = restoreContext(r.root, path.join(r.state, 'swarm', sourceId), source, goal)
 await swarm([...args, '--', goal], false, { previous, sourceId, id, mode, workers, board, rules, probeGroups, replay, context, candidateTurn,
   dependencies:profile?.deps, entryDigest:profile?.entries?.digest, windows:profile?.windows })

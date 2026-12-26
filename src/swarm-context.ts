@@ -79,15 +79,44 @@ export function sharedContext(root: string, name: string) {
   }
 }
 
-// Bind the private filename to the original daemon journal. Never accept
+// The daemon already journals and delivers the first user post to every
+// restricted thread. Pin that exact post, never generate a project document
+// or substitute an amended board, a private instruction or a summary.
+export function sharedGoal(source: string, run: string, posts: readonly Post[]) {
+  if (!source.trim() || [...source].length > 8000 || Buffer.byteLength(source) > 16384 ||
+      /[\0\u001b\ufffd\p{Cs}]/u.test(source) || safeMessage(source) !== source.replaceAll('\r\n','\n'))
+    throw Error('共享目标为空、超限或含疑似凭据')
+  if (/\.md\b/i.test(source)) throw Error('目标引用了文档，请用 --context-file 明确指定需求原文')
+  const digest = hash(source)
+  return {
+    name: null, source,
+    check() {
+      const first = posts[0]
+      if (first?.run !== run || first.from !== 'user' || first.intent !== 'request' ||
+          first.to.length || first.replyTo != null || first.message !== source)
+        throw Error('首条任务与原始目标不一致')
+    },
+    marker: (id: string) => '共享需求摘要 ' + hash(JSON.stringify([id, null, digest])),
+    remember(dir: string) { save(file(dir, 'context.json'), JSON.stringify({ boardGoal: true })) },
+  }
+}
+
+// Bind the private reference to the original daemon journal. Never accept
 // arbitrary file instructions from a recovery note, model or browser.
-export function restoreContext(root: string, dir: string, rows: Entry[]) {
+export function restoreContext(root: string, dir: string, rows: Entry[], goal?: string) {
   const recorded = rows.find(e => e.type === 'work' && e.name === 'coordinator' &&
     e.kind === 'read' && e.detail.startsWith('共享需求摘要 '))
   const ref = file(dir, 'context.json')
   if (!recorded && !fs.existsSync(ref)) return
   if (recorded?.type !== 'work' || !fs.existsSync(ref)) throw Error('共享需求索引不完整')
-  const name: unknown = JSON.parse(text(ref)).name
+  const {name, boardGoal}: {name?: unknown; boardGoal?: unknown} = JSON.parse(text(ref))
+  if (boardGoal === true && name === undefined && goal !== undefined) {
+    const task = sharedGoal(goal, recorded.run, rows.filter((row): row is Post => row.type === 'post'))
+    task.check()
+    if (task.marker(recorded.run) !== recorded.detail) throw Error('原始目标摘要不一致')
+    return // The validated goal is already supplied to the new read-only run.
+  }
+  if (boardGoal !== undefined) throw Error('共享目标索引无效')
   if (typeof name !== 'string') throw Error('共享需求路径无效')
   const context = sharedContext(root, name)
   if (context.marker(recorded.run) !== recorded.detail) throw Error('共享需求与原始记录不一致')

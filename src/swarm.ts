@@ -21,7 +21,7 @@ import { candidateGate, serialGate } from './swarm-gate.js'
 import { replayCases } from './swarm-replay.js'
 import { cooperation } from './swarm-cooperation.js'
 import { collaborationEvidence, exactIntegerTag, impactBrief, integerTargets, needsModuleProbe, reviewInstructions, sharedRules, verifiedReply } from './swarm-review.js'
-import { briefPost, developerInbox, indexedBoard, readCursor, readReceipts, sharedContext, turnBoard } from './swarm-context.js'
+import { briefPost, developerInbox, indexedBoard, readCursor, readReceipts, sharedContext, sharedGoal, turnBoard } from './swarm-context.js'
 import { writerSessions } from './swarm-session.js'
 import { callMetrics } from './swarm-metrics.js'
 import { agyReport } from './swarm-usage.js'
@@ -282,7 +282,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const sessions = writerSessions(id, !!v['reuse-session'], !!v['reuse-agy-session'])
   const measureAgy = v.metrics ? agyTurnMetrics() : undefined
   const cursors = new Map<string, number>()
-  const context = v['context-file'] === undefined ? recovery?.context : sharedContext(r.root, v['context-file'])
+  const posts: Extract<Entry, { type: 'post' }>[] = []
+  const context = preset?.boardGoal ? sharedGoal(requested, id, posts)
+    : v['context-file'] === undefined ? recovery?.context : sharedContext(r.root, v['context-file'])
   const mapped = !!v['repo-map']
   const opening = (mapped || v.prefetch) && delegate && v.write && !linked && !recovery && context
   if (mapped && !opening) throw Error('--repo-map 需要 delegate --write --context-file')
@@ -297,7 +299,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if ((v['draft-checks'] || v['prepared-review']) && (!ordinary || isolated !== 'all'))
     throw Error('写后检查和预备反例需要全员受限工具及独立开发副本')
   if (v['probe-entry'] && !isolated) throw Error('只读独立入口需要受限验收工具')
-  if (v['typed-contracts'] && (!context || isolated !== 'all' || (!recovery && !ordinary)))
+  if (v['typed-contracts'] && (!context?.name || isolated !== 'all' || (!recovery && !ordinary)))
     throw Error('公开接口需要共享需求和全员受限工具')
   if (v['prepared-review'] && !v['overlap-review']) throw Error('预备反例需要 --overlap-review')
   if (v['compact-review'] && !v['prepared-review']) throw Error('精简实测依据需要 --prepared-review')
@@ -321,7 +323,11 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   let handoffSummary = ''
   let commands: string[] = []
   let waitingForReview = false
-  const proofLog = evidence(goal, context?.source)
+  // A board goal is already parsed as a caller instruction. Never parse it
+  // a second time as Markdown and turn its examples into extra commands.
+  const proofLog = evidence(goal, context?.name ? context.source : undefined)
+  if (context?.name === null && !proofLog.required.length)
+    throw Error('受限任务原文须明确必验命令，例如“运行 node --test”')
   const overlap = v['overlap-review'] && delegate && v.write && context && !comet && !recovery
   let canPrepare = false
   let releaseReview: { id: number; merge: (size: number) => Promise<void> } | undefined
@@ -344,7 +350,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const interactiveAuthors = new Set<string>()
   const revisited = new Set<string>()
   const source = writing ? cooperationSource(r.root, goal) : ''
-  const requirements = context && source !== context.source ? source + '\n' + context.source : source
+  const requirements = context?.name && source !== context.source ? source + '\n' + context.source : source
+  const mapHints = context?.name ? goal + '\n' + context.source : goal
   // Decide checkout size and schedule checks with the same policy, including on repair.
   function authorCheck(writers: number) {
     if (!direct || writers !== 1 || isolated !== 'all' || !supportsDraftChecks(proofLog.required, !!dependencies)) return
@@ -360,7 +367,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const team = teamPolicy(r,v.writers,ordinary ? settings?.roles.build.swarmWriters : undefined,v.scope,peers)
   if (isolated && !recovery) {
     checkToolScope(r.root, team.scope)
-    planFiles = planView(r.root, context!.name, goal + '\n' + context!.source,
+    planFiles = planView(r.root, context!.name, mapHints,
       preset && isolated==='all' ? team.scope : undefined)
     if (!planFiles || !team.scope.every(n => planFiles!.files.includes(n)))
       throw Error('受限工具需要覆盖授权范围的干净源码快照')
@@ -382,7 +389,6 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   save(path.join(dir, 'plan.json'), JSON.stringify(planning))
   save(path.join(dir, 'reply.json'), JSON.stringify(reply))
   save(path.join(dir, 'inspection.json'), JSON.stringify(inspection))
-  const posts: Extract<Entry, { type: 'post' }>[] = []
   const initial = routes.select('', writing, 0)
   function controlled(name:string) {
     return isolated === 'all' || (isolated === 'review' && name === 'verifier')
@@ -474,6 +480,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     }) : undefined
     const size = posts.length
     if (call.boardSize !== undefined && call.boardSize !== size) throw Error('消息板与调度器不同步')
+    if (context?.name === null) {
+      if (call.boardSize === undefined) throw Error('原始目标需要完整消息板游标')
+      context.check()
+    }
     const early = call.earlyReview
     if (early && (!canPrepare || call.name !== 'verifier' || !builds || call.boardSize === undefined))
       throw Error('非法提前验收请求')
@@ -578,10 +588,11 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (coordinator && profile) work({kind:'read',detail:profile})
     if (coordinator && ordinary && (team.direct || contracts) && mapped && opening && v.probe && !proofLog.nodeScript &&
         proofLog.required.length && !v.platform?.some(p => p.includes('=')) &&
-        !rows.some(e => e.type === 'control') && !requirements.includes(exactIntegerTag)) {
-      const snapshot = planFiles ?? planView(root,opening.name,goal + '\n' + opening.source)
+        !rows.some(e => e.type === 'control') && !requirements.includes(exactIntegerTag) && !goal.includes(exactIntegerTag)) {
+      const snapshot = planFiles ?? planView(root,opening.name,mapHints)
       const planned = contracts && interfacePlan(team.scope,contracts.estimates,team.mode,peers,routes.capacity(route.provider))
-      const prepared = planned ?? (snapshot && team.direct && !contracts ? directPlan(team.scope,opening.source,snapshot.view,snapshot.windowed) : undefined)
+      const prepared = planned ?? (snapshot && team.direct && !contracts ? directPlan(team.scope,opening.source,
+        snapshot.view,snapshot.windowed,{fixedSolo:team.fixed===1,boardGoal:opening.name===null}) : undefined)
       if (snapshot && prepared) {
         team.check(prepared.workers)
         opening.check()
@@ -883,7 +894,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     // Never place the preloaded source in argv. Argument-based launchers
     // can use a checked inventory without dropping the requirements.
     if (opening && !resumed && transport && (coordinator || job?.attempts === 1)) {
-      const plan = coordinator ? planFiles ?? planView(root, opening.name, mapped ? goal + '\n' + opening.source : undefined) : undefined
+      const plan = coordinator ? planFiles ?? planView(root, opening.name, mapped ? mapHints : undefined) : undefined
       const view = inline && !(job && windowed) ? plan?.view ?? changes?.opening() : undefined
       if (view) {
         planFiles ??= plan
@@ -893,7 +904,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           (windowed?'，每项为路径、局部片段，完整行为需补查。\n':'，每项为路径、全文。已提供的内容无需重复查阅，缺失、冲突或过期时按需补查。\n') + view
       } else if (plan) {
         const list = JSON.stringify(plan.files)
-        if (prompt.length + opening.prefix(root, false).length + list.length + 2048 < argumentPromptLimit) {
+        if (opening.name !== null && prompt.length + opening.prefix(root, false).length + list.length + 2048 < argumentPromptLimit) {
           planFiles ??= plan
           attached = true
           prompt += '\n' + plan.note + '已核对 Git 状态干净。' +
@@ -967,7 +978,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       prompt += '\n在 functions.exec 内按上述 uri: 格式生成一个用例参数，勿打印长参数。' +
         (targets.length ? '按规则独立精算，如 BigInt(x)*BigInt(y)，按接口编码，安全 Number 勿写成字符串。' : '')
     let authorRoleOffset:number|undefined, otherContracts:(()=>string)|undefined
-    if (context) {
+    if (context?.name) {
       const limit = restricted || builtin(route.provider)?.prompt === undefined ? Infinity : argumentPromptLimit - prompt.length - 1
       const compact = !!(v['compact-startup'] && transport && ordinary && !call.extra)
       const full=context.prefix(root, resumed, limit, compact)
@@ -1062,7 +1073,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
             observe:row => receive!(JSON.stringify(row) + '\n'),
             writer:!!job,repair:!!repair || !!recovery || !!job && job.attempts !== 1,
             dedupe:!!acp && !!v['dedupe-observations'],
-            protect:[...(context ? [context.name]:[]),...(adapters?.files ?? []),
+            protect:[...(context?.name ? [context.name]:[]),...(adapters?.files ?? []),
               ...(contracts?.examples.map(e=>e.module) ?? [])],
           }
           if (acp) {

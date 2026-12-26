@@ -81,7 +81,7 @@ function bootstrap(cwd: string, roots: ('.agents' | '.claude')[]) {
   return checked.sort(([a],[b]) => a < b ? -1 : a === b ? 0 : 1)
 }
 
-function mentionedPaths(text: string) {
+export function mentionedPaths(text: string) {
   return new Set(text.match(/[\p{L}\p{N}_./-]+\.[A-Za-z0-9]+/gu)?.map(p => p.replace(/^\.\//,'')))
 }
 
@@ -100,7 +100,7 @@ export function authorReferences(root: string, plan: { files: string[]; view: st
 // In a nested tree select a bounded set from the *tracked* index only.
 // A path match influences context, never write scope. A large project with
 // no unambiguous file references falls back to interactive discovery.
-function mappedView(cwd: string, document: string, hints: string, merged: boolean, scope?:readonly string[]) {
+function mappedView(cwd: string, document: string | null, hints: string, merged: boolean, scope?:readonly string[]) {
   const index = git(cwd, 'ls-files', '-v', '--stage', '-z', '--', '.',
     ':(top,exclude,icase,literal)' + meta).split('\0').filter(Boolean)
   if (index.length > 50000) return
@@ -117,15 +117,19 @@ function mappedView(cwd: string, document: string, hints: string, merged: boolea
       counts.set(key,(counts.get(key) ?? 0) + 1)
     }
   }
-  if (!tracked.has(document.toLowerCase()) || !names.length) return
+  if (!names.length) return
+  if (document === null ? !scope?.length || scope.some(n=>!names.includes(n)) : !tracked.has(document.toLowerCase())) return
   const paths = mentionedPaths(hints)
-  const mentioned = names.filter(n => {
+  // A board-only handoff has no extra document grant. Even in a tiny tree
+  // attach only the scoped files and exact tracked references from the goal.
+  const mentioned = document === null ?
+    [...new Set([...(scope ?? []), ...names.filter(n=>paths.has(n))])] : names.filter(n => {
     const base = path.posix.basename(n)
     return paths.has(n) || (counts.get(base) === 1 && paths.has(base))
   })
   const status = git(cwd,'status','--porcelain=v1','-z','--untracked-files=all').split('\0').filter(Boolean)
   const limit = merged ? 24576 : 8192
-  let files = names.length <= 12 ? names : mentioned
+  let files = document !== null && names.length <= 12 ? names : mentioned
   let view = sourceView(cwd, files, limit)
   if (!view && files !== mentioned) {
     files = mentioned
@@ -150,9 +154,10 @@ function mappedView(cwd: string, document: string, hints: string, merged: boolea
 // Only an explicitly opted-in, small, clean Git root is sent to the planner.
 // A local config, another document, ignored source or dirty state never becomes
 // an extra attachment. Larger trees retain the usual interactive discovery.
-export function planView(root: string, document: string, mapHints?: string, scope?:readonly string[]) {
+export function planView(root: string, document: string | null, mapHints?: string, scope?:readonly string[]) {
   function read(cwd: string, merged = false) {
     if (mapHints !== undefined) return mappedView(cwd,document,mapHints,merged,scope)
+    if (document === null) return
     const names: string[] = []
     const bundles: ('.agents' | '.claude')[] = []
     let guide = false

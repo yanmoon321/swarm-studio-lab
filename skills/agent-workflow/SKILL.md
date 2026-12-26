@@ -9,6 +9,8 @@ description: 在已接入 agent-workflow 的项目中安排开发分工、复验
 
 各平台的主会话判断需要子代理时，优先自行执行 `agent-workflow delegate "目标、约束和验收要求" --host <主会话所在平台>`，已授权开发加 `--write`。按角色和 swarmPlatforms 配置混合分工，用户临时指定多个执行平台时重复传 `--platform 平台名`。Swarm 自动规划、分工、沟通、验收并定向返工。等待结果并核对证据，禁止要求用户准备任务书或手动运行。无需子代理时不启动。
 
+普通开发已选全员受限工具、角色模型和档位已明确、可写文件清楚时，可用 `--write --preset fast --isolated-tools all`，每个授权文件传一次 `--scope`。把可公开的完整目标、相对路径和必验命令写进首条任务即可。已有私有需求或接口契约时用 `--context-file`，不要复制到消息板。沿用已选人数、平台和会话，不自行切换。
+
 无启动提示时先核对未结任务。只读接手用 `agent-workflow status --pending`，首次获准开发用 `agent-workflow ensure --host <当前平台>` 同时获取分工规则，详情加 `--json`。
 
 仅在用户指定 Comet 或续接该变更时按官方技能执行。Shape 明确确认后，普通 Native Build 需协作时由主会话在官方工作区直接执行 `agent-workflow delegate --write --comet <变更名> --session <真实会话标识> --host <当前平台>`。沿用平台与模型参数，需要独立验收加 `--review independent`。无需用户抄写目标或准备任务书。Supervisor 接管的任务不重复派发。

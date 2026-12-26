@@ -93,13 +93,13 @@ agent-workflow delegate "按 SPEC.md 实现。运行 tsc --noEmit。运行 vites
 agent-workflow delegate "完成 SPEC.md。运行 tsc --noEmit。运行 vitest run。" --write --writers auto --scope src/parse.ts --scope src/report.ts --context-file SPEC.md --repo-map --sandbox-checks --node-deps --probe node --host codex --platform codex --model gpt-6.2-sol --effort low
 ```
 
-未使用公开接口契约时，只有显式文件授权、干净源码映射、独立模块断言、必验命令和可逐行核对的短需求同时具备，才考虑免规划调用。当前范围为 1–6 份已有源码、合计最多 240 行，需求至多 4 KiB，最多 6 个单行条款，每条不超过 300 字。运行时用行号将完整原文绑定到验收表，原文仍经共享需求通道分发。授权来自调用方，文档里的文件名没有授权效力。复杂文档、指定成员平台、需要额外精度约束的 Node 脚本等回到模型分工。自动模式中的规模估计是启发式建议，固定人数和明确范围由运行时核对。必须多人开发时请选择固定人数或 open。
+未使用公开接口契约时，只有显式文件授权、干净源码映射、独立模块断言、必验命令和可逐行核对的短需求同时具备，才考虑免规划调用。全文开场限 1–6 份已有源码、合计最多 240 行。片段开场限 1 份，固定单作者时最多 5 份。需求至多 4 KiB，最多 6 个单行条款，每条不超过 300 字。运行时按行号把验收表绑定到共享文件或消息板首条用户目标。授权来自调用方，需求里的文件名没有授权效力。复杂文档、指定成员平台、需要额外精度约束的 Node 脚本等回到模型分工。人数的规模估计是启发式建议，固定人数和明确范围由运行时核对。必须多人开发时请选择固定人数或 open。
 
 ### 仅开放指定工具的协作线程
 
 在上面的命令中加 `--isolated-tools review`，可限定独立验收者只能查阅选中的源码、接收候选并提交反例。改用 `--isolated-tools all` 可让规划、开发和验收各自使用全新临时线程，其中 Codex 在同一任务与推理档位内共用一个本机服务进程。不同线程不共享对话和工具权限。省略此选项即使用常规通道。工作流与面板控制仍由 Rust 处理。
 
-受限角色需要明确的平台、模型和推理档位。Codex 须使用具备 `isolatedDynamicTools` 的 app-server，本机验证版本 0.179.0。普通委派须同时开启 `--write`、`--scope`、`--repo-map`、`--context-file`、`--sandbox-checks` 和 `--probe node` 或 `--probe python`。all 不可与 `--reuse-session` 一起使用。自定义项目指引、工具隔离未确认、平台或模型不符时停止。此通道用显式角色指令与授权快照，依赖本地技能、其他 MCP、终端或自定义指令的任务请用常规通道。
+受限角色需要明确的平台、模型和推理档位。Codex 须使用具备 `isolatedDynamicTools` 的 app-server，本机验证版本 0.179.0。手动组合受限通道时须同时开启 `--write`、`--scope`、`--repo-map`、`--context-file`、`--sandbox-checks` 和 `--probe node` 或 `--probe python`。没有需求文件时可用下文的 `--preset fast --isolated-tools all` 交接完整目标。all 不可与 `--reuse-session` 一起使用。自定义项目指引、工具隔离未确认、平台或模型不符时停止。此通道用显式角色指令与授权快照，依赖本地技能、其他 MCP、终端或自定义指令的任务请用常规通道。
 
 受限验收者会收到本轮待写回的完整变更路径。运行时对照初始工作副本核验所有已跟踪与非忽略新增文件的变化，排除用户原有改动。发布前再次核对候选版本、分工及写回摘要。遇到未授权路径、清单不一致或中途篡改时停止写回。
 
@@ -162,7 +162,14 @@ node scripts/swarm-locate.mjs . directPlan --excerpt
 agent-workflow delegate "按 SPEC.md 完成实现，运行 tsc --noEmit 和 vitest run" --write --preset fast --context-file SPEC.md --scope src/parse.ts --node-deps
 ```
 
-- 预设开启精简开场与本地计量。未同时提供需求文件和写入范围时，保留常规执行通道。明确指定续接或仅限制验收者时保留该选择，相应的原有前置条件仍须满足。
+没有单独的需求文件时，主会话可以直接交接含完整条件和必验命令的目标。例中沿用已配置的模型和档位。
+
+```sh
+agent-workflow delegate "让 src/parse.mjs 的 parse 拒绝负数，抛出 TypeError。运行 node --test。" --write --preset fast --isolated-tools all --scope src/parse.mjs
+```
+
+- 目标会原样进入消息板。不要包含凭据。只有明确指定全员受限工具和写入范围时才走这条无文档通道。提及 Markdown 需求或使用 `--typed-contracts` 时仍须给出 `--context-file`。私有需求请继续使用文件方式。
+- 预设开启精简开场与本地计量。未指定需求文件和全员受限工具时保留常规通道。明确指定续接或仅限制验收者时保留该选择，相应的原有前置条件仍须满足。
 - 同时提供 `--scope` 和 `--context-file` 时，预设使用全员受限工具、源码映射、参考预读、独立沙箱、重叠验收、预备反例和精简实测依据。按授权文件推断 Node 或 Python，混合语言需指定 `--probe`。需要受限通道支持的明确角色模型和档位，能力不足或源码快照校验失败时停止。运行记录中的 `fast` 事件说明选定通道，实际直派和重叠仍受任务与容量限制。
 - 依赖共享、契约和额外只读入口分别需要显式 `--node-deps`、`--typed-contracts`、`--probe-entry`。有 Node 依赖且未启用契约时预设会申请写后检查。不会根据需求文字扩展授权、切换订阅或自动续接会话。
 - 单作者直派、未挂载 Node 依赖、必验命令只有 `python3 -m unittest` 或 `node --test` 时，预设随 `edit_source` 自动预检。无需另开会话或添加参数。
@@ -177,7 +184,7 @@ agent-workflow delegate "按 SPEC.md 完成四个统计模块，运行 python3 -
 
 ### 在大文件里做局部修改
 
-先确认目标路径，再用上面的 `--preset fast`、`--context-file` 和 `--scope` 命令。需求里尽量写明文件名、函数名和验收条件。路径只能由调用方授权，符号匹配不会增加写权限。原有的完整开场放不下时，受限通道会尝试按片段工作。需要干净的 Git 工作区和已跟踪的普通文件。最多选 12 个文件，单文件最多 512 KiB，宿主保存的整组 JSON 快照最多 2 MiB。文件中未展示的部分也要通过敏感内容和路径检查。
+先确认目标路径，再用上面的 `--preset fast` 和 `--scope` 命令。需求里尽量写明完整相对路径、函数名和验收条件。路径只能由调用方授权，符号匹配不会增加写权限。原有的完整开场放不下时，受限通道会尝试按片段工作。项目配置或主会话已指定一名作者、需求简短清晰时，可直接分配最多 5 个大文件。自动分工仍由规划者判断多文件工作量。需要干净的 Git 工作区和已跟踪的普通文件。最多选 12 个文件，单文件最多 512 KiB，宿主保存的整组 JSON 快照最多 2 MiB。文件中未展示的部分也要通过敏感内容和路径检查。
 
 规划者和作者每批最多收到 8 KiB 的源码片段数据。JS 和 TS 按顶层声明定位，Python 以顶层函数和类的标题辅助导航。按名称找不到时，可在已选文件里查找原文或指定行列。
 

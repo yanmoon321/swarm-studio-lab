@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { constraints } from './swarm-contract.js'
+import { mentionedPaths } from './swarm-checkout.js'
 import { disjoint, ownership } from './ownership.js'
 import { file, type Repo } from './workspace.js'
 import { safeRelativePath } from './swarm-work.js'
@@ -55,12 +56,16 @@ export function teamPolicy(r: Repo, requested: string | undefined, configured: W
 // are still delivered in full through sharedContext. The public board only
 // gets line ranges, never a copy of the private document. Unsupported layouts,
 // excessive size or ambiguity delegate the entire plan to the coordinator.
-export function directPlan(scope: string[], document: string, inventory: string, windowed=false) {
+export function directPlan(scope: string[], document: string, inventory: string, windowed=false,
+  options: { fixedSolo?: boolean; boardGoal?: boolean } = {}) {
   if (!scope.length || scope.length > 6 || Buffer.byteLength(document) > 4096) return
   const view = new Map<string,string>(JSON.parse(inventory))
-  if (!scope.every(p => view.has(p) && document.includes(p))) return
+  const paths = mentionedPaths(document)
+  if (!scope.every(p => view.has(p) && paths.has(p))) return
   const sourceLines = scope.reduce((n,p) => n + view.get(p)!.split('\n').length, 0)
-  if (windowed ? scope.length !== 1 : sourceLines > 240) return
+  // A window is not an estimate. Only an explicit one-writer assignment
+  // removes the need to decide how to partition multiple large sources.
+  if (windowed ? scope.length > (options.fixedSolo ? 5 : 1) : sourceLines > 240) return
   const clauses: string[] = []
   const lines = document.split(/\r?\n/)
   let heading: number | undefined
@@ -71,7 +76,8 @@ export function directPlan(scope: string[], document: string, inventory: string,
     if (/^(?:\s{4}|\t|[ ]*(?:>|<|~~~|\x60\x60\x60|\||---))/.test(raw) ||
         [...line].length > 300 || clauses.length >= 6) return
     const ref = (heading === undefined ? '' : heading + '–') + (i+1)
-    clauses.push('按共享需求原文第 ' + ref + ' 行的全部条件逐项验证，给出可复现的输入或检查依据')
+    clauses.push((options.boardGoal ? '按首条用户目标原文第 ' : '按共享需求原文第 ') +
+      ref + ' 行的全部条件逐项验证，给出可复现的输入或检查依据')
     heading = undefined
   }
   if (heading !== undefined || !clauses.length) return
