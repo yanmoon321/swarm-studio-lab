@@ -165,6 +165,16 @@ export function routing(r: Repo, c: Config | undefined, writing: boolean, opts: 
     for (const name of named.keys())
       if (!names.includes(name)) throw Error('平台指定的成员不存在 @' + name)
   }
+  // An explicit coordinator must still plan. A fast, isolated assignment
+  // may skip planning only if it preserves every other named participant.
+  // The normal team check, route selection and adapter checks still follow.
+  function permitsDirect(workers: readonly {name: string}[], restrictedFast: boolean) {
+    if (!named.size) return true
+    if (!restrictedFast || named.has('coordinator')) return false
+    for (const name of named.keys())
+      if (name !== 'verifier' && !workers.some(worker => worker.name === name)) return false
+    return true
+  }
   function launch(route: Route, readOnly: boolean, output: string, schema?: string, root = r.root) {
     const { provider, model, effort } = route
     const [exe, ...prefix] = executable(provider, r.state)
@@ -188,7 +198,7 @@ export function routing(r: Repo, c: Config | undefined, writing: boolean, opts: 
     if (free < 1) throw Error(provider + ' 并发已满')
     return free
   }
-  return { select, flags, check, launch, capacity }
+  return { select, flags, check, permitsDirect, launch, capacity }
 }
 
 // Text adapters write their final answer to stdout. Accept a single JSON

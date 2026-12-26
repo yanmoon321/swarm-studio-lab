@@ -594,13 +594,13 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (coordinator && sandboxed) work({kind:'read',detail:sandboxPolicy})
     if (coordinator && profile) work({kind:'read',detail:profile})
     if (coordinator && ordinary && (team.direct || contracts) && mapped && opening && v.probe && !proofLog.nodeScript &&
-        proofLog.required.length && !v.platform?.some(p => p.includes('=')) &&
+        proofLog.required.length &&
         !rows.some(e => e.type === 'control') && !requirements.includes(exactIntegerTag) && !goal.includes(exactIntegerTag)) {
       const snapshot = planFiles ?? planView(root,opening.name,mapHints)
       const planned = contracts && interfacePlan(team.scope,contracts.estimates,team.mode,peers,routes.capacity(route.provider))
       const prepared = planned ?? (snapshot && team.direct && !contracts ? directPlan(team.scope,opening.source,
         snapshot.view,snapshot.windowed,{fixedSolo:team.fixed===1,boardGoal:opening.name===null}) : undefined)
-      if (snapshot && prepared) {
+      if (snapshot && prepared && routes.permitsDirect(prepared.workers, !!preset && isolated === 'all')) {
         team.check(prepared.workers)
         opening.check()
         planFiles = snapshot
