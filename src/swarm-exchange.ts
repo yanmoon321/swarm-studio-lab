@@ -13,6 +13,7 @@ export type Resource = {
   model: string
   effort: string
   prompt: string
+  authorRoleOffset?: number
   schema: object
   role: string
   tools: Capability[]
@@ -77,6 +78,12 @@ export function reviewPage(value:string,file:string,page:number,pages?:number) {
 }
 
 export function exchange(task:Resource, stop:AbortSignal, remaining?:()=>number) {
+  // The host supplies the exact boundary. Never search untrusted Markdown
+  // for role markers. Keep the whole user prompt in the host byte meter.
+  const at=task.authorRoleOffset ?? 0
+  if (at!==0 && (!task.writer || task.repair || !Number.isSafeInteger(at) || task.prompt[at-1]!=='\n'))
+    throw Error('无效的作者需求边界')
+  const prompt=task.prompt.slice(0,at)+'本轮角色 @'+task.role+'。仅按职责与授权操作，禁止伪造验证结果。\n'+task.prompt.slice(at)
   const memory=observations({author:!!task.writer,repair:task.repair,protect:task.protect,dedupe:task.dedupe})
   const tools = new Map(task.tools.map(t=>[t.name,t]))
   if (tools.size !== task.tools.length || tools.has('read_observation') || tools.has('read_changes')) throw Error('重复的受限工具')
@@ -125,7 +132,6 @@ export function exchange(task:Resource, stop:AbortSignal, remaining?:()=>number)
       try {
         for(let step=1;step<=129;step++) {
           stop.throwIfAborted()
-          const prompt='本轮角色 @'+task.role+'。仅按职责与授权操作，禁止伪造验证结果。\n'+task.prompt
           const history=memory.view()
           // Keep the complete role prompt before the changing schema on
           // both sides of a section boundary. Preserve legacy wire order.

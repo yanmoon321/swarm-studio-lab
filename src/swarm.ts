@@ -901,10 +901,26 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (needsProbe && codex && !native)
       prompt += '\n在 functions.exec 内按上述 uri: 格式生成一个用例参数，勿打印长参数。' +
         (targets.length ? '按规则独立精算，如 BigInt(x)*BigInt(y)，按接口编码，安全 Number 勿写成字符串。' : '')
+    let authorRoleOffset:number|undefined, otherContracts:(()=>string)|undefined
     if (context) {
       const limit = restricted || builtin(route.provider)?.prompt === undefined ? Infinity : argumentPromptLimit - prompt.length - 1
       const compact = !!(v['compact-startup'] && transport && ordinary && !call.extra)
-      prompt = context.prefix(root, resumed, limit, compact) + '\n' + prompt
+      const full=context.prefix(root, resumed, limit, compact)
+      // Only first assignments from the host's independent interface plan.
+      // Never infer independence or the recipient's scope from Markdown.
+      const distribute=preset && compact && restricted && direct && interfaceRules && concise && boundaries &&
+        builds!.writers.size>1 && !repair && !recovery && !resumed && !rows.some(e=>e.type==='control')
+      const part=distribute && job?.owns ? contracts?.authorInput(context.name,job.owns,full) : undefined
+      if (part) otherContracts=()=>{
+        context.check()
+        if (root!==r.root) context.check(root)
+        return part.others
+      }
+      // ACP serializes the role in the same user envelope. Codex keeps
+      // its authoritative identity in developerInstructions.
+      const prefix=(part?.prompt ?? full)+'\n'
+      if (distribute && acp) authorRoleOffset=prefix.length
+      prompt=prefix+prompt
     }
     const files = planFiles?.files ?? [...new Set([...probeGroups.flat(),...(adapters?.files ?? [])])]
     if (restricted) {
@@ -949,7 +965,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           }} : undefined,
           candidate:scope.candidate?.url, early, assert:!!submit, privateDir:dir, language:v.probe === 'python' ? 'python' : 'node',
           draft:scheduled ?? draft, prepareCases:staged, deriveCases:calculated, received:inventory?.receive, overlay:peer?.overlay, tested:(signed ?? peer)?.tested,
-          prepareChecks:boundaries?.prepare,
+          prepareChecks:boundaries?.prepare, otherContracts,
           examples:boundaries?.check ?? (hasExamples && contracts && job?.owns
             ? (snapshot,signal) => contracts.check(snapshot,signal,30000,undefined,job.owns) : undefined),
           modules:submit && adapters ? [...new Set([...probeGroups.flat().filter(p => probeModule(p,v.probe)),...adapters.files])] : undefined,
@@ -957,7 +973,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           checkRead:early ? () => scope.gate!.assertDelivered() : undefined})
         try {
           const task:Resource = {
-            model:route.model!, effort, role:call.name, prompt, tools,
+            model:route.model!, effort, role:call.name, prompt, tools, authorRoleOffset,
             batchReview:nativeBatch ? ()=>{
               if (!nativeFiles?.length) throw Error('没有待验收的合并文件')
               return nativeFiles

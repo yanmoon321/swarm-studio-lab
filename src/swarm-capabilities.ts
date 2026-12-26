@@ -39,6 +39,7 @@ type Grants = {
   overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
   examples?: (root:string, signal:AbortSignal) => Promise<ExampleResult>
   prepareChecks?: (rows:unknown) => () => void
+  otherContracts?: () => string
   draft?: {
     run: (signal: AbortSignal) => Promise<unknown>
     invalidate: () => void
@@ -293,6 +294,8 @@ export function capabilities(g: Grants) {
     throw Error('缺少可复核的已授权源码视图')
   if (g.prepareChecks && (!g.examples || !g.tested || g.draft || !granted.size || g.assert || g.early))
     throw Error('边界补测仅供具有公开契约的作者使用')
+  if (g.otherContracts && (!g.examples || !g.prepareChecks || g.draft))
+    throw Error('仅可补读已绑定的作者公开契约')
   if ((g.overlay || g.examples) && (!granted.size || g.assert || g.early))
     throw Error('仅开发者可使用上游快照或公开接口自测')
   const retrieve = (names: string[]) => {
@@ -320,6 +323,15 @@ export function capabilities(g: Grants) {
       z.strictObject({ files: z.array(string).max(12), ...locate,...pages }),
       async ({ files, ...query }) => {
         g.checkRead?.()
+        // A pinned input resource, never a filesystem path, edit window,
+        // upstream mount or source-read receipt. Preserve the tool schema.
+        if (files.includes('swarm:contracts')) {
+          if (!g.otherContracts || files.length!==1 || Object.keys(query).length)
+            throw Error('仅可单独补读已绑定的作者公开契约')
+          const text=g.otherContracts()
+          work({kind:'read',detail:'补读其余公开接口契约'})
+          return text
+        }
         if (Object.keys(query).length && files.length!==1) throw Error('定位时需要明确一个文件')
         work({ kind: 'read', detail: '查阅已选源码' })
         if (!files.length) {

@@ -181,9 +181,14 @@ export async function runAcp(command:string[], task:Resource, stop:AbortSignal, 
         await select('effort',task.effort)
         const tools=field(config,'tools')
         if(tools||!attested) await select('tools','none')
-        if (!valid||field(config,'model')?.currentValue!==task.model||
-            field(config,'effort')?.currentValue!==task.effort||
-            (!attested && field(config,'tools')?.currentValue!=='none')) throw denied()
+        // Each set_config_option replaces the whole advertised menu. A
+        // later switch can remove a choice but leave its old value behind.
+        const confirmed=(name:'model'|'effort'|'tools',value:string)=>{
+          const c=field(config,name)
+          return c?.currentValue===value && supports(c,value)
+        }
+        if (!valid || !confirmed('model',task.model) || !confirmed('effort',task.effort) ||
+            ((tools || !attested) && !confirmed('tools','none'))) throw denied()
         stop.throwIfAborted()
         currentWindow=undefined
         active=sessionId
