@@ -114,7 +114,7 @@ export function agyIncrement(report: AgyReport, prior?: AgyReport) {
 
 // The current window may shrink. Never add its snapshots to usage. Keep
 // constant space per role and suppress step-level claims for broken series.
-export function contextMeter() {
+export function contextMeter(checkpoint?: (usage: Usage) => void) {
   let sum: Usage | undefined,
     reliable = true,
     steps = 0,
@@ -126,11 +126,26 @@ export function contextMeter() {
     observed = false
   let window: Window | undefined,
     peakUsed = 0
+  let saved: Usage | undefined
+  function save(value: Usage) {
+    if (!checkpoint) return
+    let next: Usage
+    try { next = plusUsage(undefined, value) } catch { return }
+    if (next.cached_input_tokens === undefined || !(next.input_tokens || next.output_tokens)) return
+    if (saved && (counters.some(k => (next[k] ?? 0) < (saved![k] ?? 0)) ||
+        (next.input_tokens === saved.input_tokens && next.output_tokens === saved.output_tokens))) return
+    saved = next
+    checkpoint({ ...next })
+  }
   const sample: Sample = ({ usage, total, window: w }) => {
     if (w && count(w.used) && count(w.size) && w.size > 0 && w.used <= w.size) {
       window = { used: w.used, size: w.size }
       peakUsed = Math.max(peakUsed, w.used)
     }
+    // The fresh thread total can survive a missing last chunk. A repeated
+    // notification is not a new request. Do not deduplicate equal ACP deltas.
+    if (total) save(total)
+    if (total && sum && counters.every(k => total[k] === sum?.[k])) return
     if (!usage) {
       reliable = false
       return
@@ -147,6 +162,7 @@ export function contextMeter() {
       reliable = false
       return
     }
+    if (!total) save(sum)
     if (!steps) {
       firstInput = usage.input_tokens
       firstCached = usage.cached_input_tokens

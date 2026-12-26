@@ -19,9 +19,12 @@ function sum(rows, key) {
 
 // Accept extracted metrics or a single work event. Never print event text.
 function decode(call) {
+  return measurement(call, '调用统计 ')
+}
+
+function measurement(call, marker) {
   if (!object(call)) return null
   if (!Object.hasOwn(call, 'type')) return call
-  const marker = '调用统计 '
   if (call.type !== 'work' || call.kind !== 'run' || typeof call.detail !== 'string' ||
       !call.detail.startsWith(marker)) return null
   try {
@@ -43,6 +46,50 @@ function tokens(call) {
   if (![input, cached, output, written, thinking].every(count) ||
       cached + written > input || thinking > output) return null
   return { input, cached, written, fresh: input - cached - written, output }
+}
+
+// One journal per attempt. Keep the activation even if it died before the
+// first usage update. Never sum a cumulative snapshot with a terminal report.
+function journal(run, key) {
+  const active = new Map()
+  let journalId
+  for (const e of run.events) {
+    if (!object(e)) throw Error('Invalid event')
+    if (e.run !== undefined) {
+      if (typeof e.run !== 'string' || !e.run || (journalId && e.run !== journalId))
+        throw Error('Mixed journals')
+      journalId = e.run
+    }
+    if (e.type === 'active') {
+      if (!count(e.id) || active.has(e.id) || typeof e.name !== 'string' || route(e) !== key)
+        throw Error('Invalid activation or mixed route')
+      active.set(e.id, {name: e.name})
+      continue
+    }
+    if (e.type !== 'work' || typeof e.detail !== 'string') continue
+    if (e.kind === 'read' && e.name === 'coordinator' &&
+        /^已按授权范围直派 · [1-5] 名作者 · 规划模型调用 0$/.test(e.detail)) {
+      const plan = active.get(0)
+      if (plan?.name === e.name && !plan.final && !plan.partial) plan.skip = true
+      continue
+    }
+    if (e.kind !== 'run') continue
+    const snapshot = e.detail.startsWith('用量快照 ')
+    if (!snapshot && !e.detail.startsWith('调用统计 ')) continue
+    const row = snapshot ? measurement(e, '用量快照 ') : decode(e)
+    const call = active.get(row?.id)
+    if (!call || call.name !== e.name || call.final || call.skip) throw Error('Unmatched measurement')
+    if ((snapshot || call.partial) && (row.resumed || Object.hasOwn(row, 'usageScope')))
+      throw Error('Ambiguous cumulative usage')
+    const current = tokens(snapshot ? {usage: row.partialUsage} : row)
+    if (current && call.partial && Object.keys(current).some(k => current[k] < call.partial[k]))
+      throw Error('Regressing usage')
+    if (snapshot) {
+      if (!current) throw Error('Invalid usage snapshot')
+      call.partial = current
+    } else call.final = row
+  }
+  return [...active.values()].filter(c => !c.skip)
 }
 
 function context(call) {
@@ -90,15 +137,20 @@ function route(run) {
 
 function attempt(run) {
   const key = route(run)
-  if (!key || !Array.isArray(run.calls) || !count(run.wallMs) ||
+  if (!key || !(Array.isArray(run.calls) && run.events === undefined ||
+      Array.isArray(run.events) && run.calls === undefined) || !count(run.wallMs) ||
       typeof run.delivered !== 'boolean' || typeof run.firstPass !== 'boolean' ||
       (run.firstPass && !run.delivered)) throw Error('Invalid attempt')
-  const calls = run.calls.map(decode)
+  const entries = run.events ? journal(run, key) : run.calls.map(c => ({final: decode(c)}))
+  const calls = entries.map(c => c.final)
   const valid = calls.map(tokens)
+  const measured = valid.filter(Boolean).length
+  const known = valid.map((v, i) => v ?? entries[i].partial).filter(Boolean)
   const contexts = calls.map(context).filter(Boolean)
   const windows = calls.map(windowInfo).filter(Boolean)
   return { key, delivered: run.delivered, firstPass: run.firstPass, wallMs: run.wallMs,
-    calls: calls.length, measured: valid.filter(Boolean).length, usage: total(valid),
+    calls: calls.length, measured, usage: total(valid),
+    partial: known.length - measured, known: total(known),
     contexts, windows }
 }
 
@@ -127,11 +179,15 @@ function group(rows, rates) {
   const firstPass = rows.filter(r => r.firstPass).length
   const usage = total(rows.map(r => r.usage))
   const cost = estimate(usage, rates)
+  const knownUsage = total(rows.map(r => r.known).filter(Boolean))
+  const knownCost = estimate(knownUsage, rates)
   const wallMs = sum(rows, 'wallMs')
   if (![wallMs, sum(rows, 'calls'), sum(rows, 'measured')].every(count)) throw Error('Overflow')
   return { key: rows[0].key, attempts: rows.length, delivered, firstPass,
     firstPassRate: ratio(firstPass, rows.length), calls: sum(rows, 'calls'), measured: sum(rows, 'measured'),
     usage, cacheShare: usage ? ratio(usage.cached, usage.input) : null,
+    partial: sum(rows, 'partial'), knownUsage, knownCost,
+    knownCostPerDelivery: knownCost === null ? null : ratio(knownCost, delivered),
     cost, costPerDelivery: cost === null ? null : ratio(cost, delivered),
     wallMs, msPerDelivery: ratio(wallMs, delivered), latency: tails(rows), context: pressure(rows) }
 }

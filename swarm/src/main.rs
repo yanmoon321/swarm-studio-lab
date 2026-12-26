@@ -26,6 +26,7 @@ const WAKE_BATCH_LIMIT: usize = 16;
 #[derive(Default)]
 struct WorkBudget {
     bytes: usize,
+    meter_bytes: usize,
     extra_failures: usize,
     // One fixed-size receipt for the released call, independent of diff volume.
     review_receipt: Option<usize>,
@@ -35,6 +36,19 @@ impl WorkBudget {
     fn retain(&mut self, name: &str, work: &mut Work) -> bool {
         if work.detail.len() > 65536 || work.file.as_ref().is_some_and(|p| p.len() > 1024) {
             return false;
+        }
+        // Keep accounting bounded and separate. Neither a large diff nor a
+        // long stream of snapshots should displace the other evidence.
+        if work.kind == control::WorkKind::Run
+            && work.file.is_none()
+            && (work.detail.starts_with("用量快照 ") || work.detail.starts_with("调用统计 "))
+        {
+            let bytes = work.detail.len() + 256;
+            if self.meter_bytes + bytes > 1_000_000 {
+                return false;
+            }
+            self.meter_bytes += bytes;
+            return true;
         }
         if self.bytes < 2_000_000 {
             self.bytes += work.detail.len() + 256;
@@ -935,6 +949,26 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounting_has_a_separate_bounded_budget() {
+        let mut budget = WorkBudget::default();
+        let mut event = Work {
+            kind: control::WorkKind::Run,
+            detail: "用量快照 {}".into(),
+            file: None,
+        };
+        assert!(budget.retain("writer", &mut event));
+        assert_eq!(budget.bytes, 0);
+        budget.bytes = 2_000_000;
+        event.detail = "调用统计 {}".into();
+        assert!(budget.retain("verifier", &mut event));
+        budget.meter_bytes = 1_000_000;
+        assert!(!budget.retain("writer", &mut event));
+        event.kind = control::WorkKind::Error;
+        event.detail = "独立断言 · 复验".into();
+        assert!(budget.retain("verifier", &mut event));
+    }
 
     #[test]
     fn diffs_cannot_displace_replay_receipts() {

@@ -466,7 +466,12 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     }
   }
   async function execute(call: Call, scope: TurnScope) {
-    const meter = v.metrics ? callMetrics() : undefined
+    const meter = v.metrics ? callMetrics(undefined, partialUsage => {
+      // Fresh restricted resources only. Persist before a tool error, timeout
+      // or scheduler shutdown can prevent the final metrics envelope.
+      if (restricted && !resumed && !failure)
+        send({id:call.id,work:{kind:'run',detail:'用量快照 '+JSON.stringify({id:call.id,partialUsage})}})
+    }) : undefined
     const size = posts.length
     if (call.boardSize !== undefined && call.boardSize !== size) throw Error('消息板与调度器不同步')
     const early = call.earlyReview

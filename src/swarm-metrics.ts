@@ -1,4 +1,4 @@
-import { contextMeter, counters as fields } from './swarm-usage.js'
+import { contextMeter, counters as fields, type Usage } from './swarm-usage.js'
 
 // Measure locally observable intervals. A CLI turn can contain many model
 // requests. Tool intervals can overlap or nest (tool_call / command_execution).
@@ -34,7 +34,7 @@ function union() {
   }
 }
 
-export function callMetrics(clock = () => Math.round(performance.now())) {
+export function callMetrics(clock = () => Math.round(performance.now()), checkpoint?: (usage: Usage) => void) {
   const received = clock()
   let start = received, spawned: number | undefined, thread: number | undefined
   let first: number | undefined, action: number | undefined, completed: number | undefined
@@ -84,7 +84,7 @@ export function callMetrics(clock = () => Math.round(performance.now())) {
     batch = undefined
   }
   let usage: Record<string, number> | undefined
-  const context = contextMeter()
+  const context = contextMeter(checkpoint)
   function capture(counters: Record<string, number>) {
     const valid = fields.filter(k => Number.isSafeInteger(counters[k]) && counters[k] >= 0)
     usage = valid.length ? Object.fromEntries(valid.map(k => [k, counters[k]])) : undefined
