@@ -2,7 +2,8 @@ import { connect, history } from './studio.js'
 import { evidence } from './swarm-evidence.js'
 import { prepareProbe, probeGuide } from './swarm-probe.js'
 import { prepareChecks } from './swarm-checks.js'
-import { closeSandbox, draftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxVersion, sandboxProfile } from './swarm-sandbox.js'
+import { closeSandbox, draftChecks, supportsDraftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxVersion, sandboxProfile } from './swarm-sandbox.js'
+import { authorProjection } from './swarm-projection.js'
 import { probeModule, nativeProbe } from './swarm-native-probe.js'
 import { nodeDependencies } from './swarm-deps.js'
 import { isolatedServer } from './swarm-isolated.js'
@@ -344,6 +345,15 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const revisited = new Set<string>()
   const source = writing ? cooperationSource(r.root, goal) : ''
   const requirements = context && source !== context.source ? source + '\n' + context.source : source
+  // Decide checkout size and schedule checks with the same policy, including on repair.
+  function authorCheck(writers: number) {
+    if (!direct || writers !== 1 || isolated !== 'all' || !supportsDraftChecks(proofLog.required, !!dependencies)) return
+    if (dependencies) return v['draft-checks'] ? 'draft' : undefined
+    if (sandboxed && (preset || v['draft-checks']) &&
+        !/(?:仅|只)(?:由|限|允许)?(?:独立)?(?:验收|验证|合并后)|\b(?:verifier.only|only (?:the )?verifier|only after merg\w*)\b/i.test(goal+'\n'+requirements))
+      return 'preflight'
+    return undefined
+  }
   let coop = cooperation(goal, rules, requirements)
   // A collaboration request can veto the shortcut, never enable it.
   const peers = !!coop.instruction || /多人|多名|(?:并行|分工|协作|多位|多[个名])(?:开发|实现|编写|完成)|[二两三四五六2-6]\s*(?:位|个|名)?(?:作者|开发|成员|代理)|\b(?:teamwork|collaborat\w*|in parallel|(?:two|three|four|five|six|[2-6])\s+(?:authors|developers|agents|workers))\b/i.test(goal + '\n' + requirements)
@@ -596,14 +606,12 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       findings:{anyOf:[object(Object.fromEntries(rules.map((_,i) =>
         ['K'+(i+1),object({ method:compactReview ? {anyOf:[{type:'integer'},string]} : string, observed:string })]))),{type:'null'}]},
     }) : inspection
-    const draft = job && direct && builds!.writers.size === 1 && v['draft-checks'] && job.owns && dependencies
+    const check = job?.owns && restricted ? authorCheck(builds!.writers.size) : undefined
+    const checks = check && job?.owns
       ? draftChecks(root, proofLog.required, job.owns, Math.min(timeout,60)*1000, work, dependencies,windowed)
       : undefined
-    const preflight = job && direct && restricted && sandboxed && !dependencies &&
-      (preset || v['draft-checks']) && builds!.writers.size===1 && job.owns &&
-      !/(?:仅|只)(?:由|限|允许)?(?:独立)?(?:验收|验证|合并后)|\b(?:verifier.only|only (?:the )?verifier|only after merg\w*)\b/i.test(goal+'\n'+requirements)
-      ? draftChecks(root,proofLog.required,job.owns,Math.min(timeout,60)*1000,work,undefined,windowed)
-      : undefined
+    const draft = check === 'draft' ? checks : undefined
+    const preflight = check === 'preflight' ? checks : undefined
     if (job) repairedCheck=undefined
     const hasExamples = !!(contracts && job?.owns?.some(n => contracts.examples.some(e => e.module === n)))
     const signed = hasExamples && direct && job?.owns ? peer ?? selfTestRecord(job.owns,true,windowed) : undefined
@@ -1351,9 +1359,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           }
           comet?.protect(event.workers.flatMap(w => w.files ?? []))
           const briefs = assignments(r, id, goal, event.workers)
-          const projection = writers > 1 && isolated === 'all' && planFiles && context
-            ? { files: planFiles.files, document: context.name } : undefined
-          if (projection)
+          const projection = isolated === 'all' && planFiles && context
+            ? authorProjection({files:planFiles.files, document:context.name}, writers, !!authorCheck(writers))
+            : undefined
+          if (projection && writers > 1)
             peersView = upstream(projection.files, new Map(event.workers
               .filter(w => w.files?.length).map(w => [w.name, w.files!])),contracts?.examples.map(c=>c.module),windowed)
           builds = development(r, settings, id, briefs, (name, i) => routes.flags(name, position(name, i)), true, projection,isolated === 'all')

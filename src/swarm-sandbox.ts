@@ -604,6 +604,12 @@ function comparisonHint(detail:string) {
 
 // Writer feedback has no route to the independent verifier's evidence log.
 // Even a passing draft is always rerun on the merged, reviewed candidate.
+export function supportsDraftChecks(commands: readonly string[], withDependencies: boolean) {
+  if (!withDependencies) return commands.length===1 &&
+    (commands[0]==='python3 -m unittest' || commands[0]==='node --test')
+  return commands.length>0 && commands.every(c => c==='vitest run' || /^(?:npx )?tsc --noEmit$/.test(c))
+}
+
 export function draftChecks(
   root: string,
   commands: string[],
@@ -613,10 +619,8 @@ export function draftChecks(
   dependencies: NodeDependencies | undefined,
   wide=false,
 ) {
-  const standard = !dependencies && commands.length===1 &&
-    (commands[0]==='python3 -m unittest' || commands[0]==='node --test')
-  if (!standard && (!dependencies || !commands.length ||
-      !commands.every(c => c==='vitest run' || /^(?:npx )?tsc --noEmit$/.test(c)))) return
+  if (!supportsDraftChecks(commands, !!dependencies)) return
+  const standard = !dependencies
   let checked: string | undefined
   let started = false
   let firstFailure: {command:string;code:number;failure:string} | undefined

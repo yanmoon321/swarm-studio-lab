@@ -83,10 +83,15 @@ const run = promisify(execFile)
 // One read at a time per private repository. Drain all readers before cleanup,
 // even if an earlier member failed. Only the caller writes the candidate.
 async function inspect(root: string, head: string) {
-  const read = async (args: string[]) =>
-    (await run('git', ['-C', root, ...args], {
+  const read = async (args: string[]) => {
+    const {stdout,stderr} = await run('git', ['-C', root, ...args], {
+      env: {...process.env, LC_ALL:'C'},
       windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
-    })).stdout
+    })
+    // ls-files can report a failed lstat and still exit 0 with a partial list.
+    if (/^(?:error|fatal):/m.test(stderr)) throw Error('Git 未能完整检查隔离工作区')
+    return stdout
+  }
   return overlay(root, head, await read(revisionArgs), await read(indexArgs), await read(fileArgs))
 }
 function delta(a: Map<string, string>, b: Map<string, string>) {
@@ -251,8 +256,8 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     checkRoot()
     fs.rmSync(base, { recursive: true, force: false, maxRetries: 4, retryDelay: 100 })
   }
-  // A restricted solo author keeps a complete private checkout, but needs
-  // no third tree. As with projected teams, the sealed seed becomes C1.
+  // Even when a solo author needs a full checkout for integration checks,
+  // the sealed seed still becomes C1. No third tree is needed.
   const solo = restricted && !projection && writers.size===1
   const reuseSeed = solo || !!projection
   const seed = file(base, reuseSeed ? 'candidate-1' : 'initial')

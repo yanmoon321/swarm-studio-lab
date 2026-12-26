@@ -308,6 +308,9 @@ export async function checkout(root: string, dest: string): Promise<void> {
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
   fs.mkdirSync(target, { mode: 0o700 })
   git(target, 'init', '--quiet', '--template=', '--initial-branch=swarm', '--object-format=' + format)
+  // The same path can cross MAX_PATH in candidate-1 but not worker-0.
+  // Keep all Git readers consistent, including snapshot and repair scans.
+  if (process.platform === 'win32') git(target, 'config', '--local', 'core.longpaths', 'true')
   // Explicit file transport creates an independent pack. No shared objects,
   // remote, branch registration, checkout filters, or ref updates in the parent.
   const fetch = execute('git', [

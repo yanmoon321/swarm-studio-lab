@@ -8,10 +8,18 @@ import { sourcePath } from './swarm-work.js'
 // integration checkout stay private to the coordinator.
 export type Projection = { files: readonly string[]; document: string }
 
+const maxSources = 12
+
+// Integrated author checks need the real test tree. Never project their input.
+export function authorProjection(access: Projection, writers: number, fullCheck: boolean) {
+  if (!writers || fullCheck || (writers === 1 && access.files.length > maxSources)) return
+  return access
+}
+
 export function project(seed: string, destinations: string[], access: Projection,
   digest: (root: string, name: string) => string, identity: (root: string) => string) {
   const { files, document } = access
-  if (!files.length || files.length > 12 || !files.every(sourcePath) ||
+  if (!files.length || files.length > maxSources || !files.every(sourcePath) ||
       !/^[\p{L}\p{N}_. /-]+\.md$/iu.test(document) ||
       document.split('/').some(x => !x || x.startsWith('.') || x.trim() !== x))
     throw Error('作者投影缺少有效的需求与源码清单')
