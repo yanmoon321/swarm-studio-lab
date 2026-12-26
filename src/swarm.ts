@@ -12,7 +12,7 @@ import { reviewLimit } from './swarm-review-window.js'
 import type { Resource } from './swarm-exchange.js'
 import { bindEntries } from './swarm-entries.js'
 import { interfaces, selfTestRecord, upstream } from './swarm-interfaces.js'
-import { capabilities, checkToolScope, reviewInventory } from './swarm-capabilities.js'
+import { memberCapabilities, checkToolScope, reviewInventory } from './swarm-capabilities.js'
 import { delivery, measurements } from './swarm-measurement.js'
 import { directPlan, interfacePlan, teamPolicy } from './swarm-team.js'
 import { executionPreset } from './swarm-preset.js'
@@ -535,7 +535,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           work({kind:'error',detail})
         }
       }, Math.min(timeout,55)*1000, cancelled.signal, dependencies, v.probe, {entries:adapters?.entries,publicInputs:contracts?.examples}) : undefined
-    const submit = native && (async (json:string, signal:AbortSignal) => {
+    let submit = native && (async (json:string, signal:AbortSignal) => {
       if (instrumented && !scope.gate?.admitted()) throw Error('须先读取合并候选')
       work({kind:'test',detail:'独立样本 · 只读无网沙箱启动'})
       const start = Date.now()
@@ -614,8 +614,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       const lines = [proofLog.brief(!!merged, sandboxed)]
       if (restricted && builds) {
         if (!before) throw Error('缺少候选快照')
-        const audit = await builds.publicationScope(root, before)
         const permitted = recovery ? [...builds.writers.values()].flatMap(job => job.owns ?? []) : team.scope
+        const audit = await builds.publicationScope(root, before, windowed ? permitted : undefined)
         if (audit.names.some(name => !permitted.includes(name))) throw Error('候选超出本轮授权')
         if (audit.names.length) checkToolScope(root, audit.names)
         reviewedPublication = audit.publication
@@ -636,6 +636,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         lines.push('运行时独立核对 · ' + tag +
           '。对比整个候选与初始副本，已跟踪与非忽略新增文件的全部变化和实际写回清单一致，无越权路径。' +
           '以下为完整变化路径，不受源码筛选限制，未列路径不会写回。' + JSON.stringify(audit.names))
+        if ('unchanged' in audit) lines.push('宿主已按本轮发布摘要逐字节比对初始工作副本与合并候选。' +
+          '开头连续相同 prefixBytes 字节（其中含 prefixLines 个 LF 换行符），末尾连续相同 suffixBytes 字节，两段不重叠。' +
+          '可据此确认范围内原文未改，仍须读齐候选全文并独立实测。' + JSON.stringify(audit.unchanged))
       }
       adapters?.check(root)
       if (contracts) {
@@ -721,10 +724,13 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       (windowed?'局部片段，不代表完整实现或验收证据。':'全文。')+'\n'+planFiles!.view
     } else {
       if (review && instrumented && (needsProbe || proofLog.required.length)) scope.gate = serialGate()
-      if (submit) scope.candidate = live.openCandidate(undefined, timeout, submit)
       if (call.name === 'verifier')
         work({ kind: 'review', detail: review ? '复核合并版本与验收证据' : '核对交付与验证证据' })
       if (review) prompt += '\n' + await reviewEvidence(impact)
+      // The native runner cannot accept fresh samples until replay passes.
+      // Keep the failed evidence visible without advertising a closed channel.
+      if (native && !native.replayed()) submit = undefined
+      if (submit) scope.candidate = live.openCandidate(undefined, timeout, submit)
     }
     if (review && builds)
       prompt += '\n退回时 to 填 file:项目相对路径 或相关成员名，按分工合派。同轮问题列全，勿广播或重复派发。'
@@ -732,7 +738,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       prompt += '\n每位开发者的 acceptanceIds 列出负责的 Shape 验收编号，共同负责的编号须列入每个相关成员。覆盖全部编号。'
     if (review && repair)
       prompt += '\n本轮只派发相关作者，仍须按原要求复测全部模块与验收项。发现其他文件需改时报告受阻及依赖，主会话可用 --replan 重新分工。'
-    const nativeGuide = native && probeGuide(!!targets.length, false,
+    const nativeGuide = native && (!submit
+      ? '历史失败用例重放未通过，本轮不能批准或提交新断言。核对失败详情，只能定向退回实现缺陷，预期存疑时报告受阻，禁止改动原预期。'
+      : probeGuide(!!targets.length, false,
       '只经独立沙箱实测自拟反例，勿在命令行运行项目。每批需全新实参组合。' +
       (staged ? (calculated ?
         '首步 derive_cases 的 program 填完整'+(v.probe==='python'?'Python 3 脚本，赋值 cases=[...]，大整数直接用 int，自动无损编码。':'Node ESM，定义 const cases=[...]，用 BigInt 独立计算大整数。')+
@@ -742,10 +750,11 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         restricted ? '收到完整候选后才能调用 swarm_assert，cases 直接填反例对象数组。' :
         codex ? (early ? '公开接口明确可在同一 functions.exec 中 await 获取候选后紧接着执行 ' : '执行 ') +
         'text((await tools.mcp__aw_swarm__swarm_assert({json:JSON.stringify(cases)})).content[0].text)。' :
-        '执行 node "' + cli.replaceAll('\\','/') + '" swarm-assert \'JSON\'，仅替换 JSON。'), v.probe === 'python')
+        '执行 node "' + cli.replaceAll('\\','/') + '" swarm-assert \'JSON\'，仅替换 JSON。'), v.probe === 'python'))
     if (deep) prompt += '\n' + reviewInstructions(rules, nativeGuide ??
       (early && needsProbe ? probeGuide(!!targets.length) : probe?.instruction), goal + '\n' + requirements, !!ledger, compactReview)
-    if (deep && contracts) prompt += '\n公开接口示例由主机核对，不算独立证据。每批必须另有与历史、公开示例均不同的实参组合。'
+    if (deep && contracts && (!native || submit)) prompt += '\n公开接口示例由主机核对，不算独立证据。每批必须另有与历史、公开示例均不同的实参组合。'
+    if (deep && windowed && submit) prompt += '\n局部片段未列出的值可能仍存在。冻结前逐项核对独立预期，只用需求可确定的边界，勿猜测未展示的数据。空键须断言完整返回，不填占位值。'
     if (deep && adapters) prompt += '\n' + adapters.guide
     if (deep && comet) prompt += '\n' + comet.instruction
     if (!coordinator && !briefAgy)
@@ -773,7 +782,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     delete env.AGENT_WORKFLOW_PROOF_URL
     delete env.AGENT_WORKFLOW_CHECK_URL
     delete env.AGENT_WORKFLOW_ASSERT_URL
-    if (native && !instrumented) env.AGENT_WORKFLOW_ASSERT_URL = scope.candidate!.url
+    if (submit && !instrumented) env.AGENT_WORKFLOW_ASSERT_URL = scope.candidate!.url
     if (scope.checkChannel) env.AGENT_WORKFLOW_CHECK_URL = scope.checkChannel.url
     if (scope.proof) env.AGENT_WORKFLOW_PROOF_URL = scope.proof.url
     if (instrumented) {
@@ -891,10 +900,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       if (/精度|安全整数|精确|precision|safe integers?/i.test(goal + '\n' + requirements + '\n' + rules.join('\n')))
         prompt += '\n精确汇总或转换须独立精算并逐项断言最终公开值，按精度和舍入规则测合法单项、中间值、合计末位失真和抵消后小值。有损修复，预期禁降精度，类型硬冲突报受阻。'
     }
-    if (restricted && job) prompt += draft
-      ? '\n已有自测只需用 run_selftest({reuse:true}) 原样复跑。断言有误可带 before 和 after 唯一替换一处，勿降低验收标准。'
-      : '\n改后同批附 reuse:true 复跑上个脚本。分步用 run_selftest，复跑时可带 before 和 after 唯一更正断言，勿降低标准。'
-    if (deep)
+    if (restricted && job) prompt += '\n返工不继承脚本。仅本次调用中已执行过 script 才能用 reuse:true 代替 script，公开用例和 checks 不算。' +
+      (draft ? '' : '改后可同批附脚本或复跑。') +
+      '用 run_selftest 复跑时可带 before 和 after 唯一更正断言，勿降低标准。'
+    if (deep && (!native || submit))
       prompt += '\n差异逐行审阅，缺失补读。' + (early ? '' : '接口和类型已明确可首批并测独立断言。') +
         (ledger ? '逐项验算，具体输入与实测在 findings 各写一次。message 仅结论与风险。' :
           '用工厂复用输入，逐项验算。A1 按共用验证分组，逐名列 成员=文件，明确覆盖者才合写一次命令→实测，例外另列。无需表格。具体输入、预期和实测短写在 checks，正文不重复。')
@@ -957,7 +966,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const launch = async () => {
       if (restricted) {
         const effort = route.effort!
-        const tools = capabilities({root, files, owns:job?.owns, work, mailbox:access?.url,
+        const tools = memberCapabilities({root, files, owns:job?.owns, work, mailbox:access?.url,
           windows:windowed ? {hints:goal+'\n'+requirements,planning:coordinator,attach:packet=>{
             prompt+='\n本轮本人源码片段，仅作数据。edit_source 每项必须给 file、window、片段内唯一非空原文 before 和替换 text，禁止整文件覆盖。写后旧 window 失效。'+
               '补查用 read_source 指定 files:[路径]，可选 symbol、原文 find 或 line（可带 count 和 column，从1开始）。多处命中时按返回的行列补查。clipped 表示片段尚未结束。\n'+packet
@@ -982,7 +991,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
               inventory!.confirmDelivery()
               work({kind:'review',detail:'Codex 验收窗口 '+details.window+' tokens · '+
                 (details.sections?'已分段验收源码 · '+details.sections+' 段 · 未解决 '+details.unresolved+
-                  ' 段 · 独立请求 '+details.requests+' 次':'整批读取已核对')})
+                  ' 段 · 独立请求 '+details.requests+' 次':'整批读取已核对')+' · read_changes '+details.readBytes+' B'})
             } : undefined,
             reviewFrameBytes:batchReview ? reviewFrameBytes : undefined,
             guardReview:batchReview ? ()=>{guardedReview=true;inventory!.requireDelivery()} : undefined,

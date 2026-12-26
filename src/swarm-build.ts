@@ -264,7 +264,7 @@ export function development(
       return area?.root(name) ?? r.root
     },
     publicationDigest: () => area!.publicationDigest(),
-    publicationScope: (root: string, observed: string) => area!.publicationScope(root, observed),
+    publicationScope: (root: string, observed: string, compare?:readonly string[]) => area!.publicationScope(root, observed, compare),
     prepareReview(): string {
       if (!area) throw Error('开发工作区尚未就绪')
       return area.prepareReview()

@@ -23,7 +23,7 @@ export type Resource = {
   batchReview?: () => string[]
   reviewFrameBytes?: number
   guardReview?: () => void
-  nativeReviewed?: (details:{window:number;sections:number;requests:number;unresolved:number})=>void
+  nativeReviewed?: (details:{window:number;sections:number;requests:number;unresolved:number;readBytes:number})=>void
   protect?: readonly string[]
   sample?: Sample
   observe(row: object): void

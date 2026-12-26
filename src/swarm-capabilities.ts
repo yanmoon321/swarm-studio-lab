@@ -6,7 +6,7 @@ import { generatedGuide } from './managed-instructions.js'
 import { file, save } from './workspace.js'
 import { intents } from './swarm-mail.js'
 import { sandboxRun } from './swarm-sandbox.js'
-import { variants } from './swarm-variants.js'
+import { RegisteredChecksError, variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
 import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
 import { sourcePages, sourceWindows, type Query } from './swarm-source.js'
@@ -158,6 +158,28 @@ export function reviewInventory(requireDelivery=false) {
       if (!bound || missing.size || !delivered) throw Error('缺少合并后实际变更文件的完整读取凭据')
     },
   }
+}
+
+class SelftestSelectionError extends Error {}
+
+// The raw tools reject ambiguous requests. Give the author a single chance
+// to resubmit a rejected selection, before any edit, check or receipt exists.
+export function memberCapabilities(g: Grants): Capability[] {
+  let corrected = false
+  return capabilities(g).map(tool => {
+    if (tool.name !== 'edit_source' && tool.name !== 'run_selftest') return tool
+    return {...tool, async invoke(args, signal) {
+      try {
+        return await tool.invoke(args, signal)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (corrected || !(error instanceof SelftestSelectionError || error instanceof RegisteredChecksError)) throw error
+        corrected = true
+        g.work({kind:'run',detail:'自测请求未执行 · 已提示作者重新提交'})
+        return JSON.stringify({applied:false,executed:false,reason:error.message})
+      }
+    }}
+  })
 }
 
 export function capabilities(g: Grants) {
@@ -362,8 +384,10 @@ export function capabilities(g: Grants) {
   let lastScript: string | undefined
   function selectScript(script?: string, reuse?: boolean) {
     if (!reuse) return script
-    if (lastScript === undefined || script !== undefined)
-      throw Error('须先执行自测，复跑时不再提供脚本')
+    if (script !== undefined)
+      throw new SelftestSelectionError('script 与 reuse:true 互斥。请移除 reuse 和脚本更正参数，带完整 script 重新提交。')
+    if (lastScript === undefined)
+      throw new SelftestSelectionError('本次调用尚未执行脚本，返工不继承旧脚本。请移除 reuse 和脚本更正参数，带完整 script 重新提交。')
     return lastScript
   }
   // The draft runner already starts after each edit and overlaps decoding.
@@ -371,7 +395,7 @@ export function capabilities(g: Grants) {
   const inline = g.draft ? {} : { script: source.optional(), reuse: z.boolean().optional() }
   const extra = g.prepareChecks ? {checks:variants.optional()} : {}
   const tip = g.prepareChecks
-    ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result.'
+    ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result. Omit checks to retain them. Otherwise keep all prior inputs in order.'
     : ''
   const change = z.strictObject({ file: string,
     ...(windows ? {window:string.min(1),before:string.min(1)} : {before:string.optional()}),
@@ -464,8 +488,8 @@ export function capabilities(g: Grants) {
       (python ? 'Python 3' : 'Node ESM, relative .ts imports supported') +
         (g.draft
           ? ' script on the selected source snapshot only. Offline, read-only, no installed packages, use relative paths under the current directory. This does not replace independent checks.' +
-            ' Send reuse:true instead of script to rerun your previous self-test on current files. Optionally replace one unique before with after.'
-          : ' on current selected files. Offline, read-only, relative paths, no packages. Independent checks still required. script or reuse:true (optional unique before/after replacement).') +
+            ' Send reuse:true instead of script only for a script run in this invocation. Optionally replace one unique before with after.'
+          : ' on current selected files. Offline, read-only, relative paths, no packages. Independent checks still required. script or reuse:true for a script run in this invocation (optional unique before/after replacement).') +
         (g.examples ? ' Pass {} to run typed examples for your assigned modules.' : '') +
         (g.prepareChecks ? ' Reruns saved edit_source checks. Supply checks to correct expectations in order or append tests.' : '') +
         (g.draft?.wait ? ' Public checks already run after edits. Pass {} to collect their results or supply an additional script to run concurrently.' : ''),

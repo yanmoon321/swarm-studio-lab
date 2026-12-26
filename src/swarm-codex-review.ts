@@ -12,10 +12,28 @@ const invalid=()=>new ReviewFailure('review-section','Codex 验收回执缺失�
 
 // The code is absent from instructions and the output schema. Place it at
 // the seam so a head/tail clipping policy cannot preserve just the edges.
-function packet(text:string,code:string) {
-  let at=Math.floor(text.length/2)
+function receipt(text:string,code:string,at=Math.floor(text.length/2)) {
   if (/[\uDC00-\uDFFF]/.test(text[at]) || text.slice(at-1,at+1)==='\r\n') at--
-  return JSON.stringify({first:text.slice(0,at),reviewReceipt:code,last:text.slice(at)})
+  return {first:text.slice(0,at),reviewReceipt:code,last:text.slice(at)}
+}
+
+// Wrap just the source spanning the midpoint. Quoting a serialized file
+// array a second time used to push otherwise complete reads into new threads.
+function sourcePacket(sources:Map<string,string>,code:string) {
+  const rows=[...sources]
+  const widths=rows.map(([,text])=>JSON.stringify(text).length-2)
+  let remaining=Math.floor(widths.reduce((sum,n)=>sum+n,0)/2)
+  let index=0
+  while (remaining>widths[index]) remaining-=widths[index++]
+  const body=rows[index][1]
+  // Measure the escaped width while cutting only the original string.
+  // A quote, backslash or control character may occupy several positions.
+  let at=0
+  while (remaining>0 && at<body.length) {
+    const c=body.charCodeAt(at++)
+    remaining-=c<32 ? JSON.stringify(body[at-1]).length-2 : c===34 || c===92 ? 2 : 1
+  }
+  return JSON.stringify(rows.map(([file,text],i)=>[file,i===index?receipt(text,code,at):text]))
 }
 
 export function codexReview(task:Resource, run:(section:Resource)=>Promise<string>) {
@@ -46,8 +64,8 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
   }}))
   tools.push({
     name:'read_changes',
-    description:'After independent checks, read all outstanding post-merge files. Join first and last exactly. '+
-      'They contain [file,source] pairs or a full section report. Return reviewReceipt in the final answer.',
+    description:'After independent checks, read all outstanding post-merge [file,source] pairs or a section report. '+
+      'One source or the report has first, reviewReceipt and last. Join first and last exactly. Return reviewReceipt in the final answer.',
     inputSchema:{type:'object',properties:{},additionalProperties:false},
     async invoke(input,signal){
       if (reading || details || !input || typeof input!=='object' || Array.isArray(input) ||
@@ -81,7 +99,7 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
           sources.set(file,body)
         }
         code=randomBytes(12).toString('hex')
-        let text=packet(JSON.stringify([...sources]),code)
+        let text=sourcePacket(sources,code)
         let sections=0,unresolved=0
         if (Buffer.byteLength(text)>room()) {
           const report=await reviewSections({
@@ -111,13 +129,13 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
             if (!('final' in result)) throw invalid()
             return result.final
           })
-          text=packet(report.observation,code)
+          text=JSON.stringify(receipt(report.observation,code))
           sections=report.sections
           unresolved=report.unresolved
         }
         if (Buffer.byteLength(text)>room()) throw budget()
         toolBytes+=bytes
-        details={window,sections,requests,unresolved}
+        details={window,sections,requests,unresolved,readBytes:Buffer.byteLength(text)}
         return text
       } finally {reading=false}
     }
@@ -125,7 +143,7 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
   const schema=task.schema as {properties:object;required:string[]}
   const main:Resource={
     ...task,tools,
-    prompt:task.prompt+'\n验收合并清单要求补读时，完成独立实测后单独调用 read_changes({})。将返回的 first 与 last 原样拼接。'+
+    prompt:task.prompt+'\n验收合并清单要求补读时，完成独立实测后单独调用 read_changes({})。返回 [文件,源码] 数组或分段报告，其中一份源码或报告分成 first 与 last，原样拼接。'+
       '逐项核对全文或分段发现及跨文件依赖。终答 reviewReceipt 原样填写工具返回的同名编号，未调用时填空字符串。未解决项必须退回或阻塞。',
     schema:{...schema,properties:{...schema.properties,reviewReceipt:{type:'string'}},
       required:[...schema.required,'reviewReceipt']},

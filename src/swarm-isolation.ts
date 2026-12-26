@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { project, type Projection } from './swarm-projection.js'
 import { checkout } from './swarm-checkout.js'
+import { sourceBundle } from './swarm-work.js'
 import { publish } from './swarm-publish.js'
 import { covers } from './ownership.js'
 import { file, git, hash, save, type Repo } from './workspace.js'
@@ -19,10 +20,13 @@ function digest(root: string, name: string) {
   if (!st.isFile() || st.nlink !== 1) throw Error('只支持独立普通文件 ' + name)
   return fileDigest(p, st.mode)
 }
-function fileDigest(p: string, mode: number) {
-  const hash = createHash('sha256')
+function fileHash(mode: number) {
+  return createHash('sha256')
     .update(String(mode & 0o111))
     .update('\0')
+}
+function fileDigest(p: string, mode: number) {
+  const hash = fileHash(mode)
   const fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
   try {
     const chunk = Buffer.allocUnsafe(128 * 1024)
@@ -32,6 +36,32 @@ function fileDigest(p: string, mode: number) {
     fs.closeSync(fd)
   }
   return hash.digest('hex')
+}
+
+// Match the original working bytes (including pre-existing edits) and the
+// assembled bytes to the very same two digests committed by publicationDigest.
+// A snippet, a Git diff or an author's report cannot establish these ranges.
+function comparedSources(root:string, names:string[], expected:ReadonlyMap<string,string>) {
+  const data=sourceBundle(root,names,true)
+  if (!data) return
+  return (JSON.parse(data) as [string,string][]).map(([name,text])=>{
+    const bytes=Buffer.from(text)
+    const st=fs.lstatSync(file(root,name))
+    if (!st.isFile() || st.nlink!==1 || fileHash(st.mode).update(bytes).digest('hex')!==expected.get(name))
+      throw Error('逐字节核对的源码与发布摘要不一致')
+    return bytes
+  })
+}
+
+function unchangedEdges(file:string, before:Buffer, after:Buffer) {
+  let prefixBytes=0, prefixLines=0, suffixBytes=0
+  const limit=Math.min(before.length,after.length)
+  while (prefixBytes<limit && before[prefixBytes]===after[prefixBytes]) {
+    if (before[prefixBytes++]===10) prefixLines++
+  }
+  while (suffixBytes<limit-prefixBytes &&
+      before[before.length-1-suffixBytes]===after[after.length-1-suffixBytes]) suffixBytes++
+  return {file,prefixBytes,prefixLines,suffixBytes}
 }
 
 // Each private index starts at the same HEAD. A user may already have both
@@ -296,7 +326,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
   // A source selection can never prove which other paths changed. Compare a
   // fresh full Git view of this exact candidate to the seed and the private
   // write set. Do not disclose unrelated, ignored or rejected path names.
-  async function publicationScope(root: string, observed: string) {
+  async function publicationScope(root: string, observed: string, compare?:readonly string[]) {
     const publication = publicationDigest()
     if (root !== candidate || submitted !== observed) throw Error('验收范围与当前候选不符')
     const tree = treeId(root)
@@ -306,7 +336,12 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
         submitted !== observed || names.length !== targets.size ||
         names.some(name => !targets.has(name) || digest(root,name) !== accepted.get(name)))
       throw Error('候选完整变更清单与写回范围不符')
-    return { turn, publication, names }
+    const audit={turn,publication,names}
+    if (!compare || !names.length || names.some(n=>!compare.includes(n))) return audit
+    const original=comparedSources(r.root,names,targets)
+    const merged=comparedSources(root,names,accepted)
+    if (!original || !merged) return audit
+    return {...audit,unchanged:names.map((n,i)=>unchangedEdges(n,original[i],merged[i]))}
   }
   function apply() {
     publicationDigest()

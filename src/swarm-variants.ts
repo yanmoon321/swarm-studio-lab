@@ -12,6 +12,8 @@ export const variants = z.array(z.strictObject({
 
 export type Example = {module:string;member:string;args:unknown[];expect:{'':unknown};pure?:boolean}
 
+export class RegisteredChecksError extends Error {}
+
 function invalid(): never {
   throw Error('边界补测须基于本人公开示例，按现有路径提供不同且类型匹配的输入和完整预期')
 }
@@ -75,7 +77,7 @@ export function authorVariants(
       // Keep even failed inputs in order across edits and script retries.
       // Explicit expectation corrections and additional cases are allowed.
       if (current.some((old,i)=>!next[i] || !sameCall(old,next[i])))
-        throw Error('不能省略或替换已登记的补测输入，按原顺序更正预期或追加用例')
+        throw new RegisteredChecksError('不能省略或替换已登记的补测输入。沿用原用例请不传 checks，更正预期或追加时须按原顺序提交全部用例，保持原实参。')
       return () => { current = next }
     },
   }
