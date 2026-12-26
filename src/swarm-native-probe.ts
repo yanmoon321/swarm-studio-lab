@@ -263,6 +263,7 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
     missingExact: () => !!missing.size,
     outstanding: () => [...missing.values()],
     exactObserved: () => !!targets.length && !missing.size,
+    measured: (module:string) => !closed && !parent.aborted && !active && evidence.some(row=>row?.module===module),
     inspect(index: number) {
       if (closed || parent.aborted || active || !Number.isSafeInteger(index) || index < 1 || index > receipts.length)
         throw Error('本轮无可读的该序号通过凭据')

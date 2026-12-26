@@ -24,6 +24,7 @@ type Grants = {
   root: string
   files: readonly string[]
   owns?: readonly string[]
+  newFile?: string
   work: (row: Work) => void
   mailbox?: string
   candidate?: string
@@ -361,6 +362,11 @@ export function capabilities(g: Grants) {
     granted = new Set(g.owns ?? [])
   if ([...granted].some((n) => !selected.has(n)) || selected.size > 12 || !selected.size)
     throw Error('缺少可复核的已授权源码视图')
+  let creating=g.newFile
+  if (creating!==undefined && (!granted.has(creating) || !sourcePath(creating) || g.early || g.assert ||
+      g.received || g.candidate || g.overlay || g.examples || g.windows?.planning ||
+      fs.lstatSync(file(root,creating),{throwIfNoEntry:false})))
+    throw Error('仅负责该路径的作者可新建尚不存在的源码')
   if (g.prepareChecks && (!g.examples || !g.tested || g.draft || !granted.size || g.assert || g.early))
     throw Error('边界补测仅供具有公开契约的作者使用')
   if (g.otherContracts && (!g.examples || !g.prepareChecks || g.draft))
@@ -414,6 +420,8 @@ export function capabilities(g: Grants) {
           const {mounts} = g.overlay([...selected].map(n => [n,'']))
           return JSON.stringify({files:[...selected],mounts})
         }
+        if (creating && files.includes(creating) && files.every(n=>selected.has(n))) return JSON.stringify({absent:creating,executed:false,
+          reason:'该授权文件尚未新建。请单独读取其他文件。'})
         const current = retrieve(files)
         const rows=g.overlay?.(current).rows ?? current
         if (windows) {
@@ -433,8 +441,9 @@ export function capabilities(g: Grants) {
     ),
   )
   if (!granted.size) return tools
-  const initial = new Map(retrieve([...granted]))
-  if (windows && g.windows?.attach) {
+  const present=[...granted].filter(n=>n!==creating)
+  const initial = new Map(present.length ? retrieve(present) : [])
+  if (initial.size && windows && g.windows?.attach) {
     const packet=windows.open([...initial])
     g.windows.attach(packet,literalExamples([...initial],g.windows.hints,packet))
   }
@@ -460,11 +469,13 @@ export function capabilities(g: Grants) {
     ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result. Omit checks to retain them. Otherwise keep all prior inputs in order.'
     : ''
   const change = z.strictObject({ file: string,
-    ...(windows ? {window:string.min(1),before:string.min(1)} : {before:string.optional()}),
+    ...(windows ? g.newFile ? {window:string.min(1).optional(),before:string.min(1).optional()} :
+      {window:string.min(1),before:string.min(1)} : {before:string.optional()}),
     text: string.max(96000) })
   tools.push(
     capability(
       'edit_source',
+      (g.newFile ? 'Include the assigned new file in the first edit with only file and text. For existing files: ' : '') +
       (windows ? 'Use file, window, exact unique nonempty before inside that window, and replacement text. No whole-file writes. Read again after editing.' : g.draft
         ? 'Edit assigned sources. Omit before to write the full file. Otherwise replace a unique literal. One edit per path in a batch.'
         : 'Batch assigned files once each. Replace unique before or write whole file. Optional run_selftest script or reuse:true runs after success.') + tip,
@@ -476,6 +487,8 @@ export function capabilities(g: Grants) {
         const names = edits.map((e) => e.file)
         if (new Set(names).size !== names.length || names.some((n) => !granted.has(n)))
           throw Error('越界或重复修改')
+        if (creating && !names.includes(creating))
+          return JSON.stringify({applied:false,reason:'请在首批同时新建已授权文件',file:creating})
         const script = selectScript(
           'script' in input && typeof input.script === 'string' ? input.script : undefined,
           'reuse' in input && input.reuse === true,
@@ -486,15 +499,17 @@ export function capabilities(g: Grants) {
           const {file:name,text}=edit
           const before='before' in edit ? edit.before : undefined
           const handle='window' in edit ? edit.window : undefined
-          const current = retrieve([name])[0][1]
+          const fresh=name===creating
+          if (fresh && (before!==undefined || handle!==undefined)) throw Error('新建文件不能引用原文或片段')
+          const current = fresh ? undefined : retrieve([name])[0][1]
           if (current !== initial.get(name)) throw Error('写前源码被并发修改')
           if (
-            !windows && before !== undefined &&
+            current!==undefined && !windows && before !== undefined &&
             (!before || !current.includes(before) || current.indexOf(before) !== current.lastIndexOf(before))
           )
             return JSON.stringify({ applied: false, reason: 'before 必须唯一匹配', file: name })
-          if (windows && (!before || !handle)) throw Error('需要片段编号和唯一原文')
-          const body = windows
+          if (windows && !fresh && (!before || !handle)) throw Error('需要片段编号和唯一原文')
+          const body = current===undefined ? text : windows
             ? windows.replace(name,current,handle!,before!,text)
             : before === undefined ? text : current.replace(before, () => text)
           if (body===undefined) return JSON.stringify({applied:false,reason:'before 必须在片段中唯一匹配',file:name})
@@ -509,16 +524,22 @@ export function capabilities(g: Grants) {
           pending.push({ name, body })
         }
         if (windows) {
-          const all=new Map(retrieve([...selected]))
+          const existing=[...selected].filter(n=>n!==creating)
+          const all=new Map(existing.length ? retrieve(existing) : [])
           for (const {name,body} of pending) all.set(name,body)
           if (!sourceBundle('',[...selected],true,all)) throw Error('修改后完整快照超限')
         }
         for (const { name, body } of pending) {
           const target = file(root, name)
-          const st = fs.lstatSync(target)
-          if (!st.isFile() || st.nlink !== 1 || retrieve([name])[0][1] !== initial.get(name))
-            throw Error('写前源码已变化')
-          save(target, body, st.mode & 0o777)
+          if (name===creating) {
+            fs.writeFileSync(target,body,{flag:'wx',mode:0o600})
+            creating=undefined
+          } else {
+            const st = fs.lstatSync(target)
+            if (!st.isFile() || st.nlink !== 1 || retrieve([name])[0][1] !== initial.get(name))
+              throw Error('写前源码已变化')
+            save(target, body, st.mode & 0o777)
+          }
           initial.set(name, body)
           windows?.invalidate(name)
           work({ kind: 'write', detail: '已更新负责文件', file: name })
@@ -609,6 +630,7 @@ export function capabilities(g: Grants) {
     if (row) work({kind:row.passed?'result':'error',detail:'作者边界补测 · '+(row.passed?row.count+' 例通过':'未通过')})
   }
   async function selftest(signal:AbortSignal,script?:string) {
+    if (creating) throw Error('新建文件后才能运行补测')
     if (g.prepareChecks) g.tested!([],false,false)
     const current = retrieve([...selected])
     const {rows,mounts} = g.overlay?.(current) ?? {rows:current,mounts:undefined}

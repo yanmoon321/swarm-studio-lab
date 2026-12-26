@@ -97,10 +97,30 @@ export function authorReferences(root: string, plan: { files: string[]; view: st
   return current === sourceView('', names, 3072, baseline) ? current : undefined
 }
 
-// In a nested tree select a bounded set from the *tracked* index only.
+// Only a host-scoped literal may be new. Never infer a directory, revive a
+// deleted tracked file, or use a failed Git query as proof of absence.
+function canCreate(cwd:string, name:string, index:string[], tracked:Set<string>) {
+  if (!sourcePath(name) || tracked.has(name.toLowerCase()) ||
+      /(?:^|\/)(?:node_modules|vendor|dist|target|__pycache__)\//i.test(name) ||
+      name.split('/').some(p=>/^(?:con|nul|prn|aux|com\d|lpt\d)(?:\.|$)/i.test(p))) return false
+  const parent=path.posix.dirname(name)
+  if (parent!=='.' && (!index.some(row=>row.slice(row.indexOf('\t')+1).startsWith(parent+'/')) ||
+      !fs.lstatSync(file(cwd,parent)).isDirectory())) return false
+  if (fs.lstatSync(file(cwd,name),{throwIfNoEntry:false}) ||
+      fs.readdirSync(parent==='.'?cwd:file(cwd,parent)).some(p=>p.toLowerCase()===path.posix.basename(name).toLowerCase())) return false
+  try {
+    git(cwd,'check-ignore','--quiet','--no-index','--',name)
+    return false
+  } catch (e) {
+    const error=e as {status?:number;stderr?:Buffer;stdout?:Buffer}
+    return error.status===1 && !error.stderr?.length && !error.stdout?.length
+  }
+}
+
+// In a nested tree select a bounded set from the tracked index.
 // A path match influences context, never write scope. A large project with
 // no unambiguous file references falls back to interactive discovery.
-function mappedView(cwd: string, document: string | null, hints: string, merged: boolean, scope?:readonly string[]) {
+function mappedView(cwd: string, document: string | null, hints: string, merged: boolean, scope?:readonly string[], allowNew=false) {
   const index = git(cwd, 'ls-files', '-v', '--stage', '-z', '--', '.',
     ':(top,exclude,icase,literal)' + meta).split('\0').filter(Boolean)
   if (index.length > 50000) return
@@ -117,9 +137,17 @@ function mappedView(cwd: string, document: string | null, hints: string, merged:
       counts.set(key,(counts.get(key) ?? 0) + 1)
     }
   }
-  if (!names.length) return
-  if (document === null ? !scope?.length || scope.some(n=>!names.includes(n)) : !tracked.has(document.toLowerCase())) return
   const paths = mentionedPaths(hints)
+  let newFile:string|undefined
+  if (document===null) {
+    if (!scope?.length) return
+    const missing=scope.filter(n=>!names.includes(n))
+    if (missing.length) {
+      if (!allowNew || merged || missing.length!==1 || !paths.has(missing[0]) ||
+          !canCreate(cwd,missing[0],index,tracked)) return
+      newFile=missing[0]
+    }
+  } else if (!names.length || !tracked.has(document.toLowerCase())) return
   // A board-only handoff has no extra document grant. Even in a tiny tree
   // attach only the scoped files and exact tracked references from the goal.
   const mentioned = document === null ?
@@ -130,33 +158,44 @@ function mappedView(cwd: string, document: string | null, hints: string, merged:
   const status = git(cwd,'status','--porcelain=v1','-z','--untracked-files=all').split('\0').filter(Boolean)
   const limit = merged ? 24576 : 8192
   let files = document !== null && names.length <= 12 ? names : mentioned
-  let view = sourceView(cwd, files, limit)
+  function opening(wide=false) {
+    if (!newFile) return wide ? sourceBundle(cwd,files,true) : sourceView(cwd,files,limit)
+    // The empty string exists only in the opening packet. Do not create a
+    // stub in the project, the seed, or any tree used to issue evidence.
+    const present=files.filter(n=>n!==newFile)
+    const data=present.length ? sourceBundle(cwd,present,wide) : '[]'
+    if (!data) return
+    const rows=new Map<string,string>(JSON.parse(data))
+    rows.set(newFile,'')
+    return wide ? sourceBundle('',files,true,rows) : sourceView('',files,limit,rows)
+  }
+  let view = opening()
   if (!view && files !== mentioned) {
     files = mentioned
     view = sourceView(cwd,files,limit)
   }
   let full:string|undefined
   if (scope?.length && (!view || scope.some(n=>!files.includes(n)))) {
-    if (merged || status.length || scope.some(n=>!names.includes(n))) return
+    if (merged || status.length || scope.some(n=>n!==newFile && !names.includes(n))) return
     // Explicit host paths plus the same unambiguous read-only references.
     // Never derive write scope or a version fingerprint from a snippet.
     files=[...new Set([...scope,...mentioned])]
-    full=sourceBundle(cwd,files,true)
+    full=opening(true)
     if (!full) return
     view=sourceOpening(JSON.parse(full),hints)
   }
   if (!view || status.some(line => !merged || !line.startsWith(' M ') || !files.includes(line.slice(3)))) return
-  const modes = files.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
+  const modes = files.map(name => name===newFile ? null : fs.lstatSync(file(cwd, name)).mode & 0o111)
   const version = JSON.stringify([git(cwd,'rev-parse','--verify','HEAD^{commit}'),hash(index.join('\0')),files,modes])
-  return {view,version,files,status,guide:false, eligible:names.length,full}
+  return {view,version,files,status,guide:false, eligible:names.length,full,newFile}
 }
 
 // Only an explicitly opted-in, small, clean Git root is sent to the planner.
 // A local config, another document, ignored source or dirty state never becomes
 // an extra attachment. Larger trees retain the usual interactive discovery.
-export function planView(root: string, document: string | null, mapHints?: string, scope?:readonly string[]) {
+export function planView(root: string, document: string | null, mapHints?: string, scope?:readonly string[], allowNew=false) {
   function read(cwd: string, merged = false) {
-    if (mapHints !== undefined) return mappedView(cwd,document,mapHints,merged,scope)
+    if (mapHints !== undefined) return mappedView(cwd,document,mapHints,merged,scope,allowNew)
     if (document === null) return
     const names: string[] = []
     const bundles: ('.agents' | '.claude')[] = []
@@ -193,16 +232,16 @@ export function planView(root: string, document: string | null, mapHints?: strin
     if (!view) return
     const modes = names.map(name => fs.lstatSync(file(cwd, name)).mode & 0o111)
     const version = JSON.stringify([git(cwd, 'rev-parse', '--verify', 'HEAD^{commit}'), index, names, modes, extra])
-    return { view, version, files: names, status, guide, eligible:names.length, full:undefined }
+    return { view, version, files: names, status, guide, eligible:names.length, full:undefined, newFile:undefined }
   }
   let initial
   try { initial = read(root) } catch { return }
   if (!initial) return
-  const { version, view, files, full } = initial
+  const { version, view, files, full, newFile } = initial
   return {
-    view, files, windowed:!!full,
+    view, files, windowed:!!full, newFile,
     literalExamples:()=>full && mapHints ? literalExamples(JSON.parse(full),mapHints,view) : '',
-    note: mapHints !== undefined
+    note: newFile ? '已授权新建 '+newFile+'，原工作区没有此文件。其余选中源码均已跟踪。' : mapHints !== undefined
       ? '仅列出已跟踪源码中 ' + files.length + '/' + initial.eligible + ' 个符合筛选条件的文件。不含配置、项目指引及忽略项，仍须遵循项目指引，缺失处自行补查。'
       : initial.guide ? '已核对原装 AGENTS.md 和配套技能，与本机包一致，下文所有清单均排除这些文件。仍须遵循适用的项目指引，按需查阅。' : '',
     check() {
@@ -212,7 +251,7 @@ export function planView(root: string, document: string | null, mapHints?: strin
     // A fresh comparison from the actual assembled worktree, never writer
     // reports. Only ordinary, tracked edits can be represented without loss.
     candidate(cwd: string) {
-      if (full) return // Require post-merge full reads, never pass a window as evidence.
+      if (full || newFile) return // New files and windows require actual post-merge reads.
       try {
         const now = read(cwd, true)
         if (now?.version !== version) return

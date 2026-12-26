@@ -400,10 +400,14 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
       throw Error('候选完整变更清单与写回范围不符')
     const audit={turn,publication,names}
     if (!compare || !names.length || names.some(n=>!compare.includes(n))) return audit
-    const original=comparedSources(r.root,names,targets)
-    const merged=comparedSources(root,names,accepted)
+    // A creation has no original bytes. Never label it unchanged, or let it
+    // suppress the verified edges of the other files in the same candidate.
+    const existing=names.filter(n=>targets.get(n)!=='-')
+    if (!existing.length) return audit
+    const original=comparedSources(r.root,existing,targets)
+    const merged=comparedSources(root,existing,accepted)
     if (!original || !merged) return audit
-    return {...audit,unchanged:names.map((n,i)=>unchangedEdges(n,original[i],merged[i]))}
+    return {...audit,unchanged:existing.map((n,i)=>unchangedEdges(n,original[i],merged[i]))}
   }
   function apply() {
     publicationDigest()

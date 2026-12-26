@@ -7,7 +7,7 @@ import { sourcePath } from './swarm-work.js'
 // only of the files the host tools can use. The original manifest and full
 // integration checkout stay private to the coordinator.
 // null denotes an immutable goal already on the board. It is never a path.
-export type Projection = { files: readonly string[]; document: string | null }
+export type Projection = { files: readonly string[]; document: string | null; newFile?:string }
 
 const maxSources = 12
 
@@ -19,7 +19,9 @@ export function authorProjection(access: Projection, writers: number, fullCheck:
 
 export function project(seed: string, destinations: string[], access: Projection,
   digest: (root: string, name: string) => string, identity: (root: string) => string) {
-  const { files, document } = access
+  const { files, document, newFile } = access
+  if (newFile!==undefined && (document!==null || destinations.length!==1 || !files.includes(newFile)))
+    throw Error('新增文件只允许在单作者目标中投影')
   if (!files.length || files.length > maxSources || !files.every(sourcePath) ||
       (document !== null && (typeof document !== 'string' || !/^[\p{L}\p{N}_. /-]+\.md$/iu.test(document) ||
         document.split('/').some(x => !x || x.startsWith('.') || x.trim() !== x))))
@@ -35,24 +37,25 @@ export function project(seed: string, destinations: string[], access: Projection
   const original = new Map<string,string>()
   for (const name of names) {
     const value = digest(seed,name)
-    if (value === '-') throw Error('作者投影缺少源码或需求文件')
+    if ((value==='-') !== (name===newFile)) throw Error('作者投影缺少源码或需求文件，或新增路径已存在')
     original.set(name,value)
     for (let dir = path.posix.dirname(name); dir !== '.'; dir = path.posix.dirname(dir)) dirs.add(dir)
     for (const dest of destinations) {
       const target = file(dest,name)
       fs.mkdirSync(path.dirname(target), {recursive:true,mode:0o700})
-      fs.copyFileSync(file(seed,name),target,fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+      if (name!==newFile) fs.copyFileSync(file(seed,name),target,fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
       if (digest(dest,name) !== value) throw Error('投影期间源文件已变化')
     }
   }
   for (const [dest,ids] of pinned)
     for (const dir of dirs) ids.set(dir,identity(file(dest,dir)))
 
-  // Walk every entry including hidden and ignored names. New or deleted paths,
+  // Walk every entry including hidden and ignored names. Unlisted or deleted paths,
   // links and replaced directories cannot enter the sparse merge. The digest
   // includes executable bits. Identical files retain their original overlay
   // entries (including a user's pending edits).
   return (root: string, baseline: ReadonlyMap<string,string>) => {
+    if (newFile && baseline.has(newFile)) throw Error('新增路径与基线冲突')
     const after = new Map(baseline)
     const remaining = new Set(names)
     const ids = pinned.get(root)

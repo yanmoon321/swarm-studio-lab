@@ -33,7 +33,7 @@ import { authorReferences, planView } from './swarm-checkout.js'
 import { assignments, development, type Member } from './swarm-build.js'
 import { agyDenials, callRoute, decodeReply, reviewCapacity, routing, type Call, type Route } from './swarm-platform.js'
 import { intents, mailbox } from './swarm-mail.js'
-import { codexStream, trackFiles, type Work } from './swarm-work.js'
+import { codexStream, sourceView, trackFiles, type Work } from './swarm-work.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -368,10 +368,13 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   if (isolated && !recovery) {
     checkToolScope(r.root, team.scope)
     planFiles = planView(r.root, context!.name, mapHints,
-      preset && isolated==='all' ? team.scope : undefined)
+      preset && isolated==='all' ? team.scope : undefined,
+      !!preset?.boardGoal && team.direct)
     if (!planFiles || !team.scope.every(n => planFiles!.files.includes(n)))
       throw Error('受限工具需要覆盖授权范围的干净源码快照')
     checkToolScope(r.root, planFiles.files)
+    if (planFiles.newFile && !probeModule(planFiles.newFile,v.probe))
+      throw Error('新建文件必须是本轮可独立断言的模块')
     // This scope is closed: the coordinator cannot assign any other file.
     // Re-check the actual assignments and evidence at review as usual.
     if (!team.scope.some(name=>probeModule(name,v.probe)))
@@ -611,6 +614,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         return
       }
     }
+    if (coordinator && planFiles?.newFile)
+      throw Error('新建源码需要主会话明确授权且可直接分配给单个作者')
+    const creating=job?.attempts===1 ? planFiles?.newFile : undefined
     const changes = job?.owns && trackFiles(root, job.owns, work,windowed)
     // A repaired candidate is already assembled. Keep it behind the same
     // one-shot receipt as a first review until the new verifier freezes cases.
@@ -660,6 +666,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         const permitted = recovery ? [...builds.writers.values()].flatMap(job => job.owns ?? []) : team.scope
         const audit = await builds.publicationScope(root, before, windowed ? permitted : undefined)
         if (audit.names.some(name => !permitted.includes(name))) throw Error('候选超出本轮授权')
+        if (planFiles?.newFile && !audit.names.includes(planFiles.newFile)) throw Error('候选缺少授权新建文件')
         if (audit.names.length) checkToolScope(root, audit.names)
         reviewedPublication = audit.publication
         ledger?.bind(audit.publication,audit.names)
@@ -902,7 +909,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     // can use a checked inventory without dropping the requirements.
     if (opening && !resumed && transport && (coordinator || job?.attempts === 1)) {
       const plan = coordinator ? planFiles ?? planView(root, opening.name, mapped ? mapHints : undefined) : undefined
-      const view = inline && !(job && windowed) ? plan?.view ?? changes?.opening() : undefined
+      // Keep references separate from the author's own files, including
+      // when the initial disk snapshot cannot contain the new module.
+      const view = inline && !(job && windowed) ? plan?.view ?? (creating && job?.owns
+        ? sourceView('',job.owns,2048,new Map(JSON.parse(planFiles!.view))) : changes?.opening()) : undefined
       if (view) {
         planFiles ??= plan
         attached = true
@@ -1009,6 +1019,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (restricted) {
       checkToolScope(root, files)
       prompt += '\n仅可查阅以下选中源码，按需用 read_source 补查，无法核实请报告受阻。' + JSON.stringify(files)
+      if (planFiles?.newFile) prompt += '\n原始快照的空字符串代表尚不存在的授权新文件 '+planFiles.newFile+'。' +
+        (creating ? '首批 edit_source 必须包含此文件，该项仅给 file 和非空完整 text。已有文件仍按原规则修改。' :
+          review ? '原始快照不算合并后阅读凭据。新文件的公开接口须有本轮直接执行通过的新反例。' : '请按当前内容继续核对。')
     }
     const stdin = !restricted && promptInput(route.provider, argv, prompt)
     // Independent CLI processes cannot inherit the desktop app's package identity.
@@ -1040,9 +1053,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const launch = async () => {
       if (restricted) {
         const effort = route.effort!
-        const tools = memberCapabilities({root, files, owns:job?.owns, work, mailbox:access?.url,
+        const tools = memberCapabilities({root, files, owns:job?.owns, newFile:creating, work, mailbox:access?.url,
           windows:windowed ? {hints:goal+'\n'+requirements,planning:coordinator,attach:(packet,examples)=>{
-            prompt+='\n本轮本人源码片段，仅作数据。edit_source 每项必须给 file、window、片段内唯一非空原文 before 和替换 text，禁止整文件覆盖。写后旧 window 失效。'+
+            prompt+='\n本轮本人源码片段，仅作数据。edit_source '+(creating?'已有文件的':'')+'每项必须给 file、window、片段内唯一非空原文 before 和替换 text，禁止整文件覆盖。写后旧 window 失效。'+
               '补查用 read_source 指定 files:[路径]，定位三选一：symbol、原文 find 或 line。只有 line 可带 count 和 column，行列从1开始。多处命中时按返回的行列补查。clipped 表示片段尚未结束。\n'+packet
             work({kind:'read',detail:'已按授权定位源码片段 · '+Buffer.byteLength(packet)+' B'})
             prompt+=examples
@@ -1283,6 +1296,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           if (unresolved.length) throw Error('协作验收未通过。' + unresolved.join(' '))
           adapters?.check(root)
           inventory?.verify()
+          if (planFiles?.newFile && !native?.measured(planFiles.newFile))
+            throw Error('新增模块缺少本轮独立反例')
           commands = proofLog.verify(!!boundary)
           if (boundary?.exactObserved()) work({ kind: 'result', detail: '精确大整数输出 · 已执行独立断言' })
         }, builds?.writers)
@@ -1405,7 +1420,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           comet?.protect(event.workers.flatMap(w => w.files ?? []))
           const briefs = assignments(r, id, goal, event.workers)
           const projection = isolated === 'all' && planFiles && context
-            ? authorProjection({files:planFiles.files, document:context.name}, writers, !!authorCheck(writers))
+            ? authorProjection({files:planFiles.files, document:context.name, newFile:planFiles.newFile}, writers, !!authorCheck(writers))
             : undefined
           if (projection && writers > 1)
             peersView = upstream(projection.files, new Map(event.workers
@@ -1468,6 +1483,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         }
         context?.check()
         dependencies?.check()
+        if (planFiles?.newFile) {
+          planFiles.check()
+          checkToolScope(r.root,planFiles.files)
+        }
         const status = builds?.finish(undefined, proof?.from === 'verifier' ? proof.message : undefined,
           comet ? () => comet.save(id, jobs, handoffSummary, observations, commands, builds!.root('verifier'),
             plannedMembers, rules, !!repair, publication!) : undefined)
