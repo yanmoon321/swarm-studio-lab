@@ -31,6 +31,31 @@ export function declarations(file:string, body:string, exported = true) {
   return {unit,imports,symbols}
 }
 
+// Read only the complete baseline already delivered to the independent
+// reviewer. A previous signature is a hint. The task can change the API.
+export function missingArguments(view:string, cases:readonly {module:string;member?:string;args:unknown[]}[]) {
+  const gaps:{index:number; supplied:number; required:number}[]=[]
+  if (!cases.some(c=>c.member && /\.[cm]?ts$/.test(c.module))) return gaps
+  const files=new Map<string,string>(JSON.parse(view))
+  const sources=new Map<string,ReturnType<typeof declarations>>()
+  const ts:typeof import('typescript')=local('typescript')
+  for (const [i,c] of cases.entries()) {
+    const text=files.get(c.module)
+    if (!text || !c.member || !/\.[cm]?ts$/.test(c.module) || /\.d\.[cm]?ts$/.test(c.module)) continue
+    if (!sources.has(c.module)) sources.set(c.module,declarations(c.module,text))
+    const matches=sources.get(c.module)?.symbols.get(c.member)
+    if (matches?.size!==1) continue
+    const [decl]=matches
+    if (!ts.isFunctionDeclaration(decl) || !decl.body ||
+        ts.getModifiers(decl)?.some(m=>m.kind===ts.SyntaxKind.DefaultKeyword)) continue
+    const params=decl.parameters
+    if (params.length<=c.args.length || params.some(p=>p.initializer || p.questionToken || p.dotDotDotToken ||
+        !p.type || !ts.isIdentifier(p.name) || p.name.text==='this' || p.type.kind===ts.SyntaxKind.VoidKeyword)) continue
+    gaps.push({index:i+1, supplied:c.args.length, required:params.length})
+  }
+  return gaps
+}
+
 type Span = {start:number; end:number}
 export type Query = {symbol?:string; find?:string; line?:number; count?:number; column?:number}
 function anchors(file:string, body:string) {

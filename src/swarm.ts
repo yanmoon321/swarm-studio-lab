@@ -1051,7 +1051,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           candidate:scope.candidate?.url, early:gated, assert:!!submit, privateDir:dir, language:v.probe === 'python' ? 'python' : 'node',
           draft:scheduled ?? draft, preflight:preflight?.run, prepareCases:staged, deriveCases:calculated,
           reviewContract:calculated ? contracts?.review : undefined,
-          validatePrepared:calculated ? native?.validatePrepared : undefined,
+          validatePrepared:staged ? native?.validatePrepared : undefined,
+          originalView:staged && !calculated && !windowed && v.probe==='node' ? planFiles?.view : undefined,
           received:inventory?.receive, overlay:peer?.overlay, tested:(signed ?? peer)?.tested,
           prepareChecks:boundaries?.prepare, otherContracts,
           examples:boundaries?.check ?? (hasExamples && contracts && job?.owns

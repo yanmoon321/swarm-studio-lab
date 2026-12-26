@@ -11,7 +11,7 @@ import { caseBuilder } from './swarm-case-builder.js'
 import type { interfaces } from './swarm-interfaces.js'
 import type { nativeProbe } from './swarm-native-probe.js'
 import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
-import { literalExamples, SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
+import { literalExamples, missingArguments, SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
 import type { Capability } from './swarm-exchange.js'
 
 type ExampleResult = {
@@ -38,6 +38,7 @@ type Grants = {
   deriveCases?: boolean
   reviewContract?: ReturnType<typeof interfaces>['review']
   validatePrepared?: ReturnType<typeof nativeProbe>['validatePrepared']
+  originalView?: string
   modules?: string[]
   tested?: (rows:[string,string][],ok:boolean,examples:boolean) => void
   overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
@@ -274,15 +275,41 @@ export function capabilities(g: Grants) {
           pendingBatch=builder.sealed()
           return channel(g.candidate!, 'swarm_candidate', {}, signal)
         }))
-    } else tools.push(capability('swarm_candidate',
-      'Submit independent cases before seeing the merge. Wait for the full candidate. After review call swarm_assert with empty arguments to execute this batch.',
-      z.strictObject({ cases:batch }), ({cases},signal) => {
-        const json = JSON.stringify(cases)
-        if (pendingBatch !== undefined || Buffer.byteLength(json) > 32768)
-          throw Error('重复或过大的预备样本')
-        pendingBatch = json
-        return channel(g.candidate!, 'swarm_candidate', {}, signal)
-      }))
+    } else {
+      // No candidate channel is opened for an advisory. Reconfirmation
+      // keeps the ordered batch and expectations, including intentional gaps.
+      let retry: { original: z.infer<typeof batch>; gaps: Map<number, number> } | undefined
+      let proposals=0
+      tools.push(capability('swarm_candidate',
+        'Submit independent cases before seeing the merge. Wait for the full candidate. After review call swarm_assert with empty arguments to execute this batch.',
+        z.strictObject({ cases:batch }), async ({cases},signal) => {
+          const json = JSON.stringify(cases)
+          if (pendingBatch !== undefined || ++proposals>2 || Buffer.byteLength(json) > 32768)
+            throw Error('重复或过大的预备样本')
+          const error=g.validatePrepared?.(cases)
+          if (retry) {
+            const {original,gaps}=retry
+            if (error || cases.length!==original.length || cases.some((c,i)=>{
+              const before=original[i]
+              if (isDeepStrictEqual(c,before)) return false
+              return c.args.length!==gaps.get(i) || !isDeepStrictEqual(c.args.slice(0,before.args.length),before.args) ||
+                !isDeepStrictEqual({...c,args:before.args},before)
+            })) throw Error('只能原样确认或更正提示位置的实参，不得删换预备反例')
+          } else if (error) {
+            throw Error(error)
+          } else if (g.originalView && g.language==='node' && !g.windows) {
+            const missing=missingArguments(g.originalView,cases)
+            if (missing.length) {
+              retry={original:structuredClone(cases),gaps:new Map(missing.map(g=>[g.index-1,g.required]))}
+              work({kind:'run',detail:'独立反例 · 冻结前核对实参数量'})
+              return JSON.stringify({ready:false,executed:false,missing,
+                retry:'未冻结或领取候选。原始 TS 声明的必填位置较多，按本轮需求核对。仅可重交一次完整批次，在所列例的 args 末尾补齐实参或原样确认有意少传。序号从 1 起，其他内容不变。'})
+            }
+          }
+          pendingBatch = json
+          return channel(g.candidate!, 'swarm_candidate', {}, signal)
+        }))
+    }
   } else if (g.early && g.candidate)
     tools.push(
       capability(
