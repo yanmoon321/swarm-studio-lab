@@ -498,7 +498,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const deep = review && rules.length > 0
     const inventory = restricted && review && builds ? reviewInventory(!!reviewFrameBytes) : undefined
     const batchReview = acp && windowed && inventory ? inventory.pending : undefined
-    let guardedReview=!!reviewFrameBytes
+    const nativeBatch=!!(codex && windowed && inventory)
+    let nativeFiles:string[]|undefined
+    let guardedReview=!!reviewFrameBytes || nativeBatch
     if (reviewFrameBytes && call.name==='verifier' && !batchReview) throw Error('未建立受限 ACP 验收')
     const diagnostics: string[] = []
     const required = review ? replay.list() : []
@@ -619,6 +621,10 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         reviewedPublication = audit.publication
         ledger?.bind(audit.publication,audit.names)
         const omitted = inventory!.bind(audit.names,merged)
+        if (nativeBatch && omitted.length) {
+          nativeFiles=omitted
+          inventory!.requireDelivery()
+        }
         if (omitted.length) lines.push('此次候选未附全部修改后的源码。' +
           (guardedReview?'完成独立实测后用 read_changes({}) 检查全部源码。超出输入上限时，逐段独立验收并返回全部分段结论。结合跨文件约束和实测作最终裁决。有缺陷或无法确认时退回或阻塞。':
             batchReview?'批准前必须读完以下每个合并文件的全文。可在独立实测后用 read_changes({}) 一次取得尚缺的全部源码，逐项检查后再裁决。也可用 read_source 分批查阅。':
@@ -951,7 +957,17 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           checkRead:early ? () => scope.gate!.assertDelivered() : undefined})
         try {
           const task:Resource = {
-            model:route.model!, effort, role:call.name, prompt, tools, batchReview,
+            model:route.model!, effort, role:call.name, prompt, tools,
+            batchReview:nativeBatch ? ()=>{
+              if (!nativeFiles?.length) throw Error('没有待验收的合并文件')
+              return nativeFiles
+            } : batchReview,
+            nativeReviewed:nativeBatch ? details=>{
+              inventory!.confirmDelivery()
+              work({kind:'review',detail:'Codex 验收窗口 '+details.window+' tokens · '+
+                (details.sections?'已分段验收源码 · '+details.sections+' 段 · 未解决 '+details.unresolved+
+                  ' 段 · 独立请求 '+details.requests+' 次':'整批读取已核对')})
+            } : undefined,
             reviewFrameBytes:batchReview ? reviewFrameBytes : undefined,
             guardReview:batchReview ? ()=>{guardedReview=true;inventory!.requireDelivery()} : undefined,
             schema:coordinator ? planning : deep ? reviewSchema : concise ? completion : reply,

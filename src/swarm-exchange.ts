@@ -22,6 +22,7 @@ export type Resource = {
   batchReview?: () => string[]
   reviewFrameBytes?: number
   guardReview?: () => void
+  nativeReviewed?: (details:{window:number;sections:number;requests:number;unresolved:number})=>void
   protect?: readonly string[]
   sample?: Sample
   observe(row: object): void
@@ -43,7 +44,7 @@ const instructions = 'You are a software engineering member of Swarm Studio. Res
 
 // JSON.parse alone silently takes the last of two conflicting tool names.
 // Refuse duplicate properties and pathological nesting before dispatch.
-function response(text:string) {
+export function response(text:string) {
   const parents: Set<string>[] = []
   const invalid=():never=>{throw Error('无法解码受限回复')}
   const enter=()=>{if (parents.length>=48) invalid(); parents.push(new Set())}
@@ -66,7 +67,7 @@ function response(text:string) {
 // Expand a single ACP review request into ordinary, individually authorized
 // reads. Only the model projection changes: the file is already in the
 // action, and a single JSON string preserves each page without double escaping.
-function reviewPage(value:string,file:string,page:number,pages?:number) {
+export function reviewPage(value:string,file:string,page:number,pages?:number) {
   const data=JSON.parse(value)
   if (!data || data.file!==file || data.page!==page || !Number.isSafeInteger(data.pages) ||
       data.pages<page || data.pages>128 || (pages!==undefined && pages!==data.pages) ||
