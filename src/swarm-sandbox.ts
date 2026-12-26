@@ -456,6 +456,82 @@ function linuxReady(windows: boolean) {
   return ready
 }
 
+// The plan and the actual launcher must agree on which tool is required.
+// Only the caller's read-only dependency grant enables the local runners.
+function checkerCommand(command:string, deps?:NodeDependencies) {
+  if (deps && /^(?:npx )?tsc --noEmit$/.test(command))
+    return ['node','/node_modules/typescript/bin/tsc','--noEmit']
+  if (deps && command==='vitest run')
+    return ['node','/node_modules/vitest/vitest.mjs','run','--no-cache']
+  return command.split(' ')
+}
+
+// Fail before the first model request on an impossible fixed tool plan.
+// This does not issue a receipt, probe a candidate, touch the admission
+// cache, invoke a project script or authorize a dependency directory.
+export async function checkSandboxPlan(root:string, commands:readonly string[], language:string,
+  timeoutMs:number, deps?:NodeDependencies) {
+  if (!['node','python'].includes(language) || commands.some(c=>!c || checkName(c)!==c) ||
+      !Number.isSafeInteger(timeoutMs) || timeoutMs<1)
+    throw Error('受限验收计划无效')
+  const tools = new Map<string,string>()
+  for (const command of commands) {
+    const [program,entry] = checkerCommand(command,deps)
+    if (program==='node' && entry!=='--test') {
+      if (deps && entry.startsWith('/node_modules/')) {
+        // pnpm links are resolved only by the existing dependency stager.
+        // A missing component before any link is conclusive.
+        let dir=deps.dir
+        for (const part of entry.slice('/node_modules/'.length).split('/')) {
+          dir=path.join(dir,part)
+          const info=fs.lstatSync(dir,{throwIfNoEntry:false})
+          if (!info) throw Error('已授权的只读依赖中缺少 '+command+' 所需的入口，未启动模型')
+          if (info.isSymbolicLink()) break
+        }
+      } else if (!fs.lstatSync(file(root,entry),{throwIfNoEntry:false})) {
+        throw Error('找不到必验入口 '+entry+'，未启动模型')
+      }
+    }
+    tools.set(program,command)
+  }
+  const runtime=language==='python'?'python3':'node'
+  if (!tools.has(runtime)) tools.set(runtime,'独立断言 '+language)
+  const choices=candidates(process.platform)
+  if (choices.includes('appcontainer') && !(choices.length>1 && posixPnpm(deps?.dir)))
+    for (const name of tools.keys()) if (runtimeOf(name)) tools.delete(name)
+  if (choices.includes('seatbelt'))
+    for (const name of tools.keys()) if (seatbelt(root,name,deps?.dir)) tools.delete(name)
+  if (!tools.size) return
+  // A host-pinned executor may provide additional runtimes. Never run it
+  // speculatively or infer what it supports from the host's PATH.
+  if (choices.includes('executor') && executorBox(root,deps?.dir)) return
+  if (choices.includes('bwrap')) {
+    // Leave normal Node and Python launches on the existing warm path.
+    // Only check additional executables, inside the actual guest namespace.
+    tools.delete('node')
+    tools.delete('python3')
+    const names=[...tools.keys()]
+    if (!names.length) return
+    const limit=Math.min(timeoutMs,15000)
+    const start=performance.now(), stop=AbortSignal.timeout(limit)
+    const program='import shutil,sys\nprint("".join("1" if shutil.which(n) else "0" for n in sys.argv[1:]))'
+    const result=await (async()=>{
+      const child=launchLinux(process.platform==='win32','/usr/bin','-',
+        ['python3','-I','-B','-S','-c',program,...names],limit,stop)
+      return collect({child},'',stop,128,start)
+    })().catch(()=>undefined)
+    const bits=result?.stdout.trim()
+    if (!result || result.code!==0 || result.trimmed || !bits || bits.length!==names.length || /[^01]/.test(bits))
+      throw Error('未能确认只读无网沙箱内的必验程序，未启动模型')
+    for (const [i,name] of names.entries()) if (bits[i]==='1') tools.delete(name)
+  }
+  for (const [program,command] of tools) {
+    const hint=!deps && (program==='tsc' || program==='npx' || program==='vitest')
+      ? '。项目已有对应依赖且获准只读共享时可用 --node-deps' : ''
+    throw Error('所选沙箱无法执行 '+command+'，未启动模型'+hint)
+  }
+}
+
 // OS selection happens outside the project. A failing or timed-out job
 // is never rerun with another backend. Only fixed admission probes can fall back.
 export async function sandboxRun(
@@ -532,12 +608,7 @@ export async function sandboxChecks(
     image = await dependencySnapshot({ dir: dependencies.dir, deadline, pack: true }, signal)
   }
   async function run(command: string) {
-    const argv =
-      dependencies && /^(?:npx )?tsc --noEmit$/.test(command)
-        ? ['node', '/node_modules/typescript/bin/tsc', '--noEmit']
-        : dependencies && command === 'vitest run'
-          ? ['node', '/node_modules/vitest/vitest.mjs', 'run', '--no-cache']
-          : command.split(' ')
+    const argv = checkerCommand(command,dependencies)
     const result = await execute(root, argv, deadline - Date.now(), signal, '', 8192, dependencies, image)
     signal.throwIfAborted()
     if (!image) record(command, result.code, result.ms)

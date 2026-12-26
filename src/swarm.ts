@@ -2,7 +2,7 @@ import { connect, history } from './studio.js'
 import { evidence } from './swarm-evidence.js'
 import { prepareProbe, probeGuide } from './swarm-probe.js'
 import { prepareChecks } from './swarm-checks.js'
-import { closeSandbox, draftChecks, supportsDraftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxVersion, sandboxProfile } from './swarm-sandbox.js'
+import { checkSandboxPlan, closeSandbox, draftChecks, supportsDraftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxVersion, sandboxProfile } from './swarm-sandbox.js'
 import { authorProjection } from './swarm-projection.js'
 import { probeModule, nativeProbe } from './swarm-native-probe.js'
 import { nodeDependencies } from './swarm-deps.js'
@@ -372,6 +372,13 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     if (!planFiles || !team.scope.every(n => planFiles!.files.includes(n)))
       throw Error('受限工具需要覆盖授权范围的干净源码快照')
     checkToolScope(r.root, planFiles.files)
+    // This scope is closed: the coordinator cannot assign any other file.
+    // Re-check the actual assignments and evidence at review as usual.
+    if (!team.scope.some(name=>probeModule(name,v.probe)))
+      throw Error('授权范围内没有可独立断言的 '+v.probe+' 模块，未启动模型')
+    if (v.probe==='python' && needsModuleProbe([team.scope],proofLog.nodeScript))
+      throw Error('不能用 Python 断言替代必需的 CommonJS 验收，未启动模型')
+    await checkSandboxPlan(r.root,proofLog.required,v.probe!,timeout*1000,dependencies)
   }
   const windowed=!!(planFiles?.windowed || recovery?.windows)
   const reviewFrameBytes=v['review-frame-bytes']===undefined ? undefined : reviewLimit(v['review-frame-bytes'])
