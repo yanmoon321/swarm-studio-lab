@@ -62,12 +62,23 @@ function position(body:string,offset:number) {
   return {line:prefix.split('\n').length,column:offset-prefix.lastIndexOf('\n')}
 }
 
+// Only selector failures before issuing a window may be retried. Record
+// argument names from the allowlist, never the requested text or offsets.
+export class SourceQueryError extends Error {
+  readonly fields: string
+  constructor(message:string, q:Query) {
+    super(message)
+    const keys: (keyof Query)[] = ['symbol','find','line','count','column']
+    this.fields=keys.filter(key=>q[key]!==undefined).join('+')
+  }
+}
+
 // Fallible navigation is separate from authorization. Report misses and
 // ambiguity without issuing a handle or terminating an otherwise valid turn.
 function locate(file:string,body:string,q:Query) {
   if (q.find===undefined && q.symbol===undefined) return
   if (q.line!==undefined || q.column!==undefined || q.count!==undefined ||
-      (q.find!==undefined && q.symbol!==undefined)) throw Error('按符号、原文或行号定位，只能选一种')
+      (q.find!==undefined && q.symbol!==undefined)) throw new SourceQueryError('按符号、原文或行号定位，只能选一种',q)
   const matches:Span[]=[]
   if (q.find!==undefined) {
     if (!q.find || /\p{Cs}/u.test(q.find)) throw Error('需要完整的查找文本')
@@ -90,12 +101,12 @@ function slice(file:string,body:string,hints:string,q:Query,budget:number,span?:
   else if (q.line !== undefined) {
     for (let i=1;i<q.line;i++) {
       const next=body.indexOf('\n',start)
-      if (next<0) throw Error('起始行不存在')
+      if (next<0) throw new SourceQueryError('起始行不存在',q)
       start=next+1
     }
     const col=start+(q.column ?? 1)-1
     const newline=body.indexOf('\n',start)
-    if (col>=n || (newline>=0 && col>newline) || boundary(body,col)!==col) throw Error('起始列不可读')
+    if (col>=n || (newline>=0 && col>newline) || boundary(body,col)!==col) throw new SourceQueryError('起始列不可读',q)
     start=col
     if (q.count !== undefined) {
       end=start
@@ -106,7 +117,7 @@ function slice(file:string,body:string,hints:string,q:Query,budget:number,span?:
       }
     }
   } else {
-    if (q.column !== undefined || q.count !== undefined) throw Error('列和行数需要起始行')
+    if (q.column !== undefined || q.count !== undefined) throw new SourceQueryError('列和行数需要起始行',q)
     if (Buffer.byteLength(JSON.stringify(body))>budget) {
       const positions=anchors(file,body)
       const key=hints.match(/[$_\p{ID_Start}][$_\p{ID_Continue}]*/gu)?.find(s=>positions.get(s)?.length===1)

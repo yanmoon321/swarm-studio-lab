@@ -586,6 +586,22 @@ export async function sandboxChecks(
   )
 }
 
+// Compare only complete displayed operands. The test owns its output, so
+// return a fixed hint, never values or a claim about which side is correct.
+// This does not transform the actual inputs, expectations or receipts.
+function comparisonHint(detail:string) {
+  const pair=/^AssertionError: (.+?) != (.+)$/m.exec(detail)
+  if (!pair || pair[1]===pair[2] || /\[\d+ chars\]|\.\.\.|\\\\/.test(pair[0]) || pair[2].includes(' != ')) return
+  const [,left,right]=pair
+  const scalars=(s:string)=>s.replace(/\\u([dD][89aAbB][\da-fA-F]{2})\\u([dD][c-fC-F][\da-fA-F]{2})/g,
+    (_,hi,lo)=>String.fromCharCode(parseInt(hi,16),parseInt(lo,16)))
+  if (scalars(left)===scalars(right))
+    return 'Unicode · 显示差异仅为 UTF-16 代理对与对应单个码点。核对返回值是否需要合并有效代理对，保留原数据和其他多码点序列。'
+  if (left.normalize('NFC')===right.normalize('NFC'))
+    return 'Unicode · 断言两侧显示文本经 NFC 规范化后相同，按需求核对码点序列。'
+  return undefined
+}
+
 // Writer feedback has no route to the independent verifier's evidence log.
 // Even a passing draft is always rerun on the merged, reviewed candidate.
 export function draftChecks(
@@ -636,10 +652,14 @@ export function draftChecks(
           // the verifier. Do not put it on the board or in tool results.
           const code=list.get(name)
           if (code) firstFailure ??= {command:name,code,failure:detail}
-          if (/\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}/.test(detail))
+          const hint=comparisonHint(detail)
+          if (hint) diagnostics.push(hint)
+          else if (/\\u[dD][89aAbB][\da-fA-F]{2}\\u[dD][c-fC-F][\da-fA-F]{2}/.test(detail))
             diagnostics.push('Unicode · 诊断含 UTF-16 代理对转义，核对实际字符串的码点和长度')
+          if (detail.includes('ERR_ASSERTION')) diagnostics.push('ERR_ASSERTION')
           const types = ['AssertionError','TypeError','ValueError','IndexError','KeyError','SyntaxError',
-            'ReferenceError','RangeError','AttributeError','ImportError','ModuleNotFoundError','UnicodeError']
+            'ReferenceError','RangeError','AttributeError','ImportError','ModuleNotFoundError','UnicodeError',
+            'UnicodeEncodeError','UnicodeDecodeError','NameError','IndentationError','ZeroDivisionError']
           for (const type of types) if (detail.includes(type+':')) diagnostics.push(type)
           return
         }

@@ -9,7 +9,7 @@ import { sandboxRun } from './swarm-sandbox.js'
 import { RegisteredChecksError, variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
 import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
-import { sourcePages, sourceWindows, type Query } from './swarm-source.js'
+import { SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
 import type { Capability } from './swarm-exchange.js'
 
 type ExampleResult = {
@@ -163,20 +163,28 @@ export function reviewInventory(requireDelivery=false) {
 
 class SelftestSelectionError extends Error {}
 
-// The raw tools reject ambiguous requests. Give the author a single chance
-// to resubmit a rejected selection, before any edit, check or receipt exists.
+// One navigation correction and one self-test selection correction per
+// invocation. Never replay an operation or reinterpret ambiguous arguments.
 export function memberCapabilities(g: Grants): Capability[] {
-  let corrected = false
+  let corrected = false, navigationCorrected = false
   return capabilities(g).map(tool => {
-    if (tool.name !== 'edit_source' && tool.name !== 'run_selftest') return tool
+    if (tool.name !== 'edit_source' && tool.name !== 'run_selftest' && tool.name !== 'read_source') return tool
     return {...tool, async invoke(args, signal) {
       try {
         return await tool.invoke(args, signal)
       } catch (error) {
         signal.throwIfAborted()
+        if (tool.name === 'read_source') {
+          if (navigationCorrected || !(error instanceof SourceQueryError)) throw error
+          navigationCorrected = true
+          g.work({kind:'run',detail:'源码定位未执行 · '+error.fields+' · '+error.message})
+          return JSON.stringify({executed:false,reason:error.message,fields:error.fields,
+            retry:'仅可纠正一次。files 指定一个已授权文件，另选 symbol、find 或 line 之一。仅 line 可带 count 和 column，行列从 1 开始。'})
+        }
         if (corrected || !(error instanceof SelftestSelectionError || error instanceof RegisteredChecksError)) throw error
         corrected = true
-        g.work({kind:'run',detail:'自测请求未执行 · 已提示作者重新提交'})
+        const selection=error instanceof RegisteredChecksError ? '已登记补测输入' : '脚本选择或更正'
+        g.work({kind:'run',detail:'自测请求未执行 · '+tool.name+' · '+selection+' · 已提示作者重新提交'})
         return JSON.stringify({applied:false,executed:false,reason:error.message})
       }
     }}
@@ -340,7 +348,7 @@ export function capabilities(g: Grants) {
   tools.push(
     capability(
       'read_source',
-      (windows ? 'Read exact source windows. One file with symbol, literal find, or one-based line with optional count and UTF-16 column. For ambiguous matches choose a line. '+
+      (windows ? 'One file per lookup. Choose symbol OR literal find OR line. Only line accepts count and UTF-16 column. One-based. For ambiguous matches choose a line. '+
         (granted.size ? 'Use the returned window for editing. ' : '') :
         g.windows ? 'Read full sources. For paged results, read every page by number with one file at a time. ' : '') +
       'Read selected sources. Empty files lists available paths.' +
@@ -357,17 +365,25 @@ export function capabilities(g: Grants) {
           work({kind:'read',detail:'补读其余公开接口契约'})
           return text
         }
-        if (Object.keys(query).length && files.length!==1) throw Error('定位时需要明确一个文件')
-        work({ kind: 'read', detail: '查阅已选源码' })
+        const {page:requested,...location}=query as Query & {page?:number}
+        if (Object.keys(query).length && files.length!==1) {
+          if (windows && files.every(file=>selected.has(file))) throw new SourceQueryError('定位时需要明确一个文件',location)
+          throw Error('定位时需要明确一个文件')
+        }
         if (!files.length) {
+          work({ kind: 'read', detail: '查阅已选源码' })
           if (!g.overlay) return JSON.stringify([...selected])
           const {mounts} = g.overlay([...selected].map(n => [n,'']))
           return JSON.stringify({files:[...selected],mounts})
         }
         const current = retrieve(files)
         const rows=g.overlay?.(current).rows ?? current
-        const {page:requested,...location}=query as Query & {page?:number}
-        if (windows) return windows.open(rows,location)
+        if (windows) {
+          const value=windows.open(rows,location)
+          work({kind:'read',detail:'查阅已选源码'})
+          return value
+        }
+        work({kind:'read',detail:'查阅已选源码'})
         const payload = JSON.stringify(rows)
         if (g.windows && (requested!==undefined || Buffer.byteLength(payload)>256*1024)) {
           if (rows.length!==1) throw Error('内容过大，请逐文件读取')
@@ -384,6 +400,7 @@ export function capabilities(g: Grants) {
   let testing = false
   let checking = false
   let savedChecks = false
+  let failedPreflight: Awaited<ReturnType<NonNullable<Grants['preflight']>>> | undefined
   const source = string.min(1).max(32768)
   let lastScript: string | undefined
   function selectScript(script?: string, reuse?: boolean) {
@@ -484,6 +501,7 @@ export function capabilities(g: Grants) {
             signal.throwIfAborted()
             if (integration.status==='rejected') throw integration.reason
             if (local.status==='rejected') throw local.reason
+            failedPreflight=Object.values(integration.value.exits).some(code=>code!==0) ? integration.value : undefined
             return JSON.stringify({applied:true,files:names,...local.value,publicTests:integration.value})
           } finally { checking = false }
         }
@@ -520,14 +538,14 @@ export function capabilities(g: Grants) {
         if (checking || testing) throw Error('同一作者不能并发执行两个自测')
         let script = selectScript(input.script, reuse)
         if (reuse && script !== undefined) {
-          if ((before === undefined) !== (after === undefined)) throw Error('须指定一组替换')
+          if ((before === undefined) !== (after === undefined)) throw new SelftestSelectionError('更正脚本须同时提供 before 和 after，原样复跑只传 reuse:true。')
           if (before !== undefined) {
             const at = script.indexOf(before)
             if (at < 0 || at !== script.lastIndexOf(before))
               return JSON.stringify({executed:false,reason:'自测 before 必须唯一匹配'})
             script = source.parse(script.replace(before,() => after!))
           }
-        } else if (before !== undefined || after !== undefined) throw Error('仅复跑时允许局部更正')
+        } else if (before !== undefined || after !== undefined) throw new SelftestSelectionError('仅 reuse:true 复跑时允许 before 和 after。提交完整 script 时去掉这两项。')
         if (script === undefined && !g.examples) {
           const pending = g.draft?.wait?.()
           if (!pending) throw Error('还没有需要等待的写后检查')
@@ -537,7 +555,9 @@ export function capabilities(g: Grants) {
           g.prepareChecks!(checks)()
           savedChecks = true
         }
-        return JSON.stringify(await selftest(signal,script))
+        const result=await selftest(signal,script)
+        // A passing author example does not rerun or clear integration.
+        return JSON.stringify(failedPreflight ? {...result,unresolvedPreflight:failedPreflight} : result)
       },
     ),
   )
