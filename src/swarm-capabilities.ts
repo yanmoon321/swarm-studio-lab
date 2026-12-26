@@ -9,6 +9,7 @@ import { sandboxRun } from './swarm-sandbox.js'
 import { RegisteredChecksError, variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
 import type { interfaces } from './swarm-interfaces.js'
+import type { nativeProbe } from './swarm-native-probe.js'
 import { sourcePath, sourceBundle, safeMessage, type Work } from './swarm-work.js'
 import { literalExamples, SourceQueryError, sourcePages, sourceWindows, type Query } from './swarm-source.js'
 import type { Capability } from './swarm-exchange.js'
@@ -36,6 +37,7 @@ type Grants = {
   prepareCases?: boolean
   deriveCases?: boolean
   reviewContract?: ReturnType<typeof interfaces>['review']
+  validatePrepared?: ReturnType<typeof nativeProbe>['validatePrepared']
   modules?: string[]
   tested?: (rows:[string,string][],ok:boolean,examples:boolean) => void
   overlay?: (rows:[string,string][]) => {rows:[string,string][];mounts:{author:string;files:string[];digest:string}[]}
@@ -249,7 +251,7 @@ export function capabilities(g: Grants) {
         const parsed=batch.safeParse(value)
         if(!parsed.success || !isDeepStrictEqual(parsed.data,value) ||
             parsed.data.some(row=>!Object.keys(row.expect).length)) return
-        const error=g.reviewContract?.preflight(parsed.data)
+        const error=g.reviewContract?.preflight(parsed.data) ?? g.validatePrepared?.(parsed.data)
         return error ? {error} : JSON.stringify(parsed.data)
       },anchors)
       tools.push(capability('derive_cases',

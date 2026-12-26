@@ -589,15 +589,18 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       }
     }
     const changes = job?.owns && trackFiles(root, job.owns, work,windowed)
-    const staged = !!(early && deep && native && v['prepared-review'] && proofLog.required.length &&
+    // A repaired candidate is already assembled. Keep it behind the same
+    // one-shot receipt as a first review until the new verifier freezes cases.
+    const returning = !early && restricted && direct && !!builds && !!contracts &&
+      !!reviewedPublication && impact !== undefined
+    const prepare = !!((early || returning) && deep && native && v['prepared-review'] && proofLog.required.length &&
       planFiles?.view && Buffer.byteLength(planFiles.view) <= 16384)
-    const calculated = staged && !!contracts
     // Only interfacePlan emits one rule per scope path followed by a
     // cross-module rule. Do not infer these bindings from a planner's text.
-    const moduleRules = calculated && interfaceRules?.length === rules.length &&
+    const moduleRules = prepare && contracts && interfaceRules?.length === rules.length &&
       interfaceRules.every((rule,i)=>rule===rules[i]) ? team.scope : undefined
-    const compactReview = !!(staged && direct && v['compact-review'] && (!contracts || moduleRules))
-    const ledger = staged && direct ? measurements(rules, proofLog.required,
+    const compactReview = !!(prepare && direct && v['compact-review'] && (!contracts || moduleRules))
+    const ledger = prepare && direct ? measurements(rules, proofLog.required,
       new Map([...builds!.writers].map(([name, job]) => [name,job.owns ?? []])),
       compactReview ? native?.evidence : undefined, moduleRules) : undefined
     const reviewSchema = ledger ? object({
@@ -713,12 +716,28 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       }
       return lines.join('\n')
     }
-    if (early) {
-      if (!instrumented || required.length || releaseReview) throw Error('提前验收缺少配套的执行凭据')
+    let packet: string | undefined
+    if (!early && review) {
+      if (call.name === 'verifier')
+        work({ kind: 'review', detail: '复核合并版本与验收证据' })
+      packet = await reviewEvidence(impact)
+      // Failed replay keeps the original failure and blocks all new probes.
+      if (native && !native.replayed()) submit = undefined
+    }
+    const staged = prepare && !!submit
+    const calculated = staged && !!contracts
+    const gated = early || staged
+    if (gated) {
+      if (!instrumented || (early && required.length) || releaseReview) throw Error('提前验收缺少配套的执行凭据')
+      // Only the scheduler's early-review reservation owns REVIEW_RECEIVED.
+      // A serial repair still requires the exact packet receipt in this gate.
       const gate = scope.gate = candidateGate(() =>
-        work({ kind: 'review', detail: '已接收合并候选与验收证据' }))
+        work({ kind:'review', detail:early ? '已接收合并候选与验收证据' : '返工复验 · 已接收本轮完整候选与证据' }))
       scope.candidate = live.openCandidate(gate.read, timeout, submit)
-      releaseReview = { id: call.id, async merge(end) {
+      if (packet !== undefined) {
+        gate.release(packet)
+        work({kind:'review',detail:'返工复验 · 已隔离新候选，等待冻结新反例'})
+      } else releaseReview = { id: call.id, async merge(end) {
         if (end !== posts.length || end < size) throw Error('提前验收的增量消息已失效')
         const changed = await builds!.verifying()
         if (failure) return
@@ -733,7 +752,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         gate.release(['以下是合并后新增的消息与证据，按原目标逐项验收。', update,
           await reviewEvidence(changed), ...(probe ? ['本轮独立断言命令，按前述格式替换 JSON', probe.example] : [])].join('\n'))
       } }
-      prompt += '\n候选尚未合并。先依据需求与约束独立设计边界用例和准确预期，暂不查项目或运行命令。' +
+      prompt += (early ? '\n候选尚未合并。' : '\n返工复验。原失败序列由宿主原样重放，不能替代新样本。候选暂未交给你，须自拟新实参，勿复用旧批次。') +
+        '先依据需求与约束独立设计边界用例和准确预期，暂不查项目或运行命令。' +
         (calculated ? '先用 derive_cases 在空沙箱计算并冻结反例，再调用 swarm_candidate({}) 收取候选。' :
           staged ? '调用 swarm_candidate 时把独立样本完整填入 cases。运行时先暂存，返回本轮候选、增量消息与验收清单。' :
           restricted ? '先调用 swarm_candidate 获取本轮候选、完整增量消息与验收清单。' :
@@ -750,12 +770,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     }
     } else {
       if (review && instrumented && (needsProbe || proofLog.required.length)) scope.gate = serialGate()
-      if (call.name === 'verifier')
-        work({ kind: 'review', detail: review ? '复核合并版本与验收证据' : '核对交付与验证证据' })
-      if (review) prompt += '\n' + await reviewEvidence(impact)
-      // The native runner cannot accept fresh samples until replay passes.
-      // Keep the failed evidence visible without advertising a closed channel.
-      if (native && !native.replayed()) submit = undefined
+      if (call.name === 'verifier' && !review)
+        work({ kind: 'review', detail: '核对交付与验证证据' })
+      if (packet !== undefined) prompt += '\n' + packet
       if (submit) scope.candidate = live.openCandidate(undefined, timeout, submit)
     }
     if (review && builds)
@@ -785,6 +802,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       (early && needsProbe ? probeGuide(!!targets.length) : probe?.instruction), goal + '\n' + requirements, !!ledger, compactReview)
     if (deep && contracts && (!native || submit)) prompt += '\n公开接口示例由主机核对，不算独立证据。每批必须另有与历史、公开示例均不同的实参组合。'
     if (deep && windowed && submit) prompt += '\n局部片段未列出的值可能仍存在。冻结前逐项核对独立预期，只用需求可确定的边界，勿猜测未展示的数据。空键须断言完整返回，不填占位值。'
+    if (deep && restricted && native && submit)
+      prompt += '\nswarm_assert 与 derive_cases 只可测以下模块的公开接口：'+JSON.stringify(native.modules)+
+        '。可读的调用方不等于可执行入口。跨模块须核对调用源码、实测授权边界并结合正式集成结果，不推断未执行的覆盖。必需实测超出授权时报告受阻。'
     if (deep && adapters) prompt += '\n' + adapters.guide
     if (deep && comet) prompt += '\n' + comet.instruction
     if (!coordinator && !briefAgy)
@@ -935,7 +955,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       '用 run_selftest 复跑时可带 before 和 after 唯一更正断言，勿降低标准。'
     if (preflight) prompt += '\n每次 edit_source 自动并行预检集成命令。publicTests.exits 非零或有 unresolvedPreflight 时，即使自测通过也须在本次调用内核查并修复后重新编辑。diagnostics 仅为提示，区分原文保留与接口返回约束，勿改测试。预检不能替代合并后验收。'
     if (deep && (!native || submit))
-      prompt += '\n差异逐行审阅，缺失补读。' + (early ? '' : '接口和类型已明确可首批并测独立断言。') +
+      prompt += '\n差异逐行审阅，缺失补读。' + (gated ? '' : '接口和类型已明确可首批并测独立断言。') +
         (ledger ? '逐项验算，具体输入与实测在 findings 各写一次。message 仅结论与风险。' :
           '用工厂复用输入，逐项验算。A1 按共用验证分组，逐名列 成员=文件，明确覆盖者才合写一次命令→实测，例外另列。无需表格。具体输入、预期和实测短写在 checks，正文不重复。')
     if (needsProbe && codex && !native)
@@ -1005,16 +1025,17 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
             prompt+=examples
             if (examples) work({kind:'read',detail:'作者开场 · 原始数据样本 '+Buffer.byteLength(examples)+' B'})
           }} : undefined,
-          candidate:scope.candidate?.url, early, assert:!!submit, privateDir:dir, language:v.probe === 'python' ? 'python' : 'node',
+          candidate:scope.candidate?.url, early:gated, assert:!!submit, privateDir:dir, language:v.probe === 'python' ? 'python' : 'node',
           draft:scheduled ?? draft, preflight:preflight?.run, prepareCases:staged, deriveCases:calculated,
           reviewContract:calculated ? contracts?.review : undefined,
+          validatePrepared:calculated ? native?.validatePrepared : undefined,
           received:inventory?.receive, overlay:peer?.overlay, tested:(signed ?? peer)?.tested,
           prepareChecks:boundaries?.prepare, otherContracts,
           examples:boundaries?.check ?? (hasExamples && contracts && job?.owns
             ? (snapshot,signal) => contracts.check(snapshot,signal,30000,undefined,job.owns) : undefined),
-          modules:submit && adapters ? [...new Set([...probeGroups.flat().filter(p => probeModule(p,v.probe)),...adapters.files])] : undefined,
+          modules:submit ? native?.modules : undefined,
           inspect:staged ? native?.inspect : undefined,
-          checkRead:early ? () => scope.gate!.assertDelivered() : undefined})
+          checkRead:gated ? () => scope.gate!.assertDelivered() : undefined})
         try {
           const task:Resource = {
             model:route.model!, effort, role:call.name, prompt, tools, authorRoleOffset,

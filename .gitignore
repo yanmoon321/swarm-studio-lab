@@ -16,6 +16,7 @@ coverage/
 __pycache__/
 
 # Private runs, lab notes and local credentials
+/.adr/
 /reports/
 /test/
 /bench/

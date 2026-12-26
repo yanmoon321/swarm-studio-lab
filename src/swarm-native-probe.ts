@@ -113,6 +113,13 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
   const evidence: ({module:string; method:string} | undefined)[] = []
   // Public examples may be run again, never the sole "fresh" evidence.
   const prior = [...archive.flat() as Spec[], ...(options.publicInputs ?? [])]
+  const freshInput = (s:Spec) => !prior.some(old => old.module === s.module &&
+    old.member === s.member && equal(old.args, s.args) && equal(old.tupleArgs,s.tupleArgs) &&
+    equal(old.floatArgs,s.floatArgs))
+  function invalidCase(spec:Spec) {
+    return valid(spec, allowedFiles, !!targets.length, python) ??
+      (!modules.has(spec.module) && !endpoint(spec.module,spec.member) ? 'module' : undefined)
+  }
   let count = 0
   const stop = new AbortController()
   let active = false, closed = false, replayed = !archive.length, attempts = 0
@@ -129,14 +136,11 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
       if (!cases.length || cases.length > 16 || Buffer.byteLength(body) > 32768 ||
           !equal(group, JSON.parse(body))) return fail('format')
       for (const [i, spec] of cases.entries()) {
-        const error = valid(spec, allowedFiles, !!targets.length, python)
+        const error = invalidCase(spec)
         if (error) return fail(error, i)
-        if (!modules.has(spec.module) && !endpoint(spec.module,spec.member)) return fail('module',i)
       }
     } catch { return fail('format') }
-    const fresh = cases.map(s => !prior.some(old => old.module === s.module &&
-      old.member === s.member && equal(old.args, s.args) && equal(old.tupleArgs,s.tupleArgs) &&
-      equal(old.floatArgs,s.floatArgs)))
+    const fresh = cases.map(freshInput)
     const id = randomUUID()
     const calls = cases.map(({module:name,member,args,tupleArgs,floatArgs,expect,pure,keys,raises}) =>
       ({ name, member, args, tupleArgs, floatArgs, fields:Object.keys(expect), pure, shape:!!keys, raises, tuple:endpoint(name,member)?.tuple }))
@@ -209,6 +213,20 @@ export function nativeProbe(root: string, allowed: string[], targets: IntegerTar
       outstanding:[...missing.values()]}
   }
   return {
+    // A readable reference is not an executable grant. Export only the
+    // module names already accepted here, never the private test contents.
+    modules: [...allowedFiles],
+    // A private pre-execution check only. No guest, receipts, coverage or
+    // journal writes. The actual run still validates the entire batch.
+    validatePrepared(cases:readonly unknown[]) {
+      for (const [i,spec] of cases.entries()) {
+        const problem=invalidCase(spec as Spec)
+        if (problem==='module') return '独立反例 '+(i+1)+' 超出已授权模块或导出，未执行。可读源码不代表可调用。'
+        if (problem) return '独立反例 '+(i+1)+' 的断言格式不符 · '+problem
+      }
+      if (!(cases as Spec[]).some(freshInput)) return '须增加新实参，历史失败序列和公开示例不能替代独立新样本'
+      return undefined
+    },
     async replay() {
       if (closed || active || replayed) throw Error('无待重放序列或通道已关闭')
       const limit = Date.now() + deadlineMs
