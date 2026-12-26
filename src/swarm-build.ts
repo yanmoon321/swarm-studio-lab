@@ -143,7 +143,7 @@ export function development(
         writers.set(name, job)
       }
     })
-    area = await isolate(r, batch, writers, before!.full, projection)
+    area = await isolate(r, batch, writers, before!.full, projection, hostTools)
     return [...writers].map(([name, job]) => ({
       name,
       id: job.id,

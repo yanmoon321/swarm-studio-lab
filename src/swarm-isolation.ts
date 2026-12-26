@@ -9,7 +9,7 @@ import { sourceBundle } from './swarm-work.js'
 import { publish } from './swarm-publish.js'
 import { covers } from './ownership.js'
 import { file, git, hash, save, type Repo } from './workspace.js'
-import { snapshot } from './runtime.js'
+import { captureWorker, snapshot } from './runtime.js'
 import type { Job } from './jobs.js'
 import type { Entry } from '../web/protocol.js'
 
@@ -102,9 +102,9 @@ function signature(root: string) {
 
 // Traverse the checked seed once per cohort. Each target owns independent
 // regular files, index, objects and refs. FICLONE falls back to copying bytes.
-function duplicate(seed: string, destinations: string[]) {
+function* copies(seed: string, destinations: string[]) {
   for (const dest of destinations) fs.mkdirSync(dest, { mode: 0o700 })
-  function copy(dir: string, targets: string[]) {
+  function* copy(dir: string, targets: string[]): Generator<[string,string]> {
     for (const name of fs.readdirSync(dir)) {
       const source = path.join(dir, name)
       const st = fs.lstatSync(source)
@@ -112,16 +112,49 @@ function duplicate(seed: string, destinations: string[]) {
       if (st.isDirectory()) {
         const children = targets.map(target => path.join(target, name))
         for (const child of children) fs.mkdirSync(child, { mode: st.mode & 0o777 })
-        copy(source, children)
+        yield* copy(source, children)
       } else {
         if (!st.isFile() || st.nlink !== 1) throw Error('基线只支持独立普通文件')
-        for (const target of targets)
-          fs.copyFileSync(source, path.join(target, name), fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+        for (const target of targets) yield [source,path.join(target,name)]
       }
     }
   }
   if (!fs.lstatSync(seed).isDirectory()) throw Error('隔离基线已移动')
-  copy(seed, destinations)
+  yield* copy(seed, destinations)
+}
+const exclusiveClone = fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE
+function duplicate(seed: string, destinations: string[]) {
+  for (const [from,to] of copies(seed,destinations)) fs.copyFileSync(from,to,exclusiveClone)
+}
+
+// The author still needs the entire tree for draft integration checks.
+// Bound both pending paths and open copies. On failure drain before cleanup.
+async function duplicateWorker(seed:string, dest:string) {
+  const pending=copies(seed,[dest])
+  let stopped=false
+  async function consume() {
+    try {
+      while (!stopped) {
+        const next=pending.next()
+        if (next.done) return
+        const [from,to]=next.value
+        await fs.promises.copyFile(from,to,exclusiveClone)
+      }
+    } catch (error) {
+      stopped=true
+      throw error
+    }
+  }
+  const done=await Promise.allSettled(Array.from({length:4},consume))
+  for (const task of done) if (task.status==='rejected') throw task.reason
+}
+
+// A rejected reader must never leave its sibling using a discarded tree.
+async function together<A,B>(first:Promise<A>,second:Promise<B>) {
+  const [a,b]=await Promise.allSettled([first,second])
+  if (a.status==='rejected') throw a.reason
+  if (b.status==='rejected') throw b.reason
+  return [a.value,b.value] as const
 }
 function treeId(root: string) {
   const st = fs.lstatSync(root, { bigint: true })
@@ -152,7 +185,8 @@ function reviewStamp(root: string) {
   return hash.digest('hex')
 }
 
-export async function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string, projection?: Projection) {
+export async function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string,
+  projection?: Projection, restricted=false) {
   if (!writers.size) throw Error('缺少开发成员')
   if (
     [
@@ -195,19 +229,33 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
         throw Error('未分配的目录不能替代负责文件 ' + p)
     }
   }
-  function current(expected?: string) {
+  function checkRoot() {
     if (treeId(file(state, 'private')) !== stamp) throw Error('独立目录已被替换')
+  }
+  function current(expected?: string) {
+    checkRoot()
     const revision = signature(r.root)
     if ((expected && revision !== expected) || snapshot(r) !== initial) throw Error('原工作区已变化，停止写回')
     return revision
   }
+  // Only outside the synchronous publication lock. Use the same complete
+  // staged and working-byte digests while independent private reads run.
+  function checkOriginal() {
+    checkRoot()
+    if (signature(r.root)!==branch) throw Error('原工作区已变化，停止写回')
+    return captureWorker(r).then(observed=>{
+      if (observed.full!==initial) throw Error('原工作区已变化，停止写回')
+    })
+  }
   function clear() {
-    if (treeId(file(state, 'private')) !== stamp) throw Error('独立目录已被替换')
+    checkRoot()
     fs.rmSync(base, { recursive: true, force: false, maxRetries: 4, retryDelay: 100 })
   }
-  // Only restricted authors can operate without a Git checkout. In that
-  // case the untouched full seed becomes C1, without another tree copy.
-  const seed = file(base, projection ? 'candidate-1' : 'initial')
+  // A restricted solo author keeps a complete private checkout, but needs
+  // no third tree. As with projected teams, the sealed seed becomes C1.
+  const solo = restricted && !projection && writers.size===1
+  const reuseSeed = solo || !!projection
+  const seed = file(base, reuseSeed ? 'candidate-1' : 'initial')
   let scan: ReturnType<typeof project> | undefined
   let unmerged: string | undefined
   let baseline: Map<string, string>
@@ -215,17 +263,20 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     branch = current()
     head = branch.split(':')[0]
     await checkout(r.root, seed)
-    baseline = overlay(seed, head, git(seed, ...revisionArgs), git(seed, ...indexArgs), git(seed, ...fileArgs))
     for (const name of writers.keys()) {
       const dest = file(base, 'worker-' + locations.size)
       locations.set(name, dest)
     }
+    if (solo) {
+      const [original] = await together(inspect(seed,head),duplicateWorker(seed,file(base,'worker-0')))
+      baseline = original
+    } else baseline = await inspect(seed,head)
     if (projection) {
       if ([...writers.values()].some(job => !job.owns?.length || job.directories?.length ||
           job.owns.some(p => !projection.files.includes(p)))) throw Error('作者文件不在投影范围')
       scan = project(seed, [...locations.values()], projection, digest, treeId)
-      unmerged = reviewStamp(seed)
-    } else duplicate(seed, [...locations.values()])
+    } else if (!solo) duplicate(seed, [...locations.values()])
+    if (reuseSeed) unmerged = reviewStamp(seed)
     current(branch)
   } catch (e) {
     clear()
@@ -236,7 +287,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     if (turn || prepared) throw Error('预备验收工作区仅可在首轮准备一次')
     current(branch)
     const dest = file(base, 'candidate-1')
-    if (!scan) duplicate(seed, [dest])
+    if (!reuseSeed) duplicate(seed, [dest])
     prepared = unmerged ?? reviewStamp(dest)
     return dest
   }
@@ -248,27 +299,30 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     // The public "turn" field identifies a completely materialized snapshot.
     // Older readers may only check that field, without inspecting the tombstone.
     save(file(state, 'candidate.json'), JSON.stringify({ batch, assemblingTurn: ++turn, assembling: true }))
-    current(branch)
     const dest = file(base, 'candidate-' + turn)
     const preview = turn === 1 ? prepared ?? unmerged : undefined
     prepared = undefined
     unmerged = undefined
-    if (scan && turn > 1) {
+    if (!preview) current(branch)
+    if (reuseSeed && turn > 1) {
       // Keep the failed candidate intact. Reconstruct from the same pinned
       // original, never from a previous turn's (possibly reverted) writes.
       await checkout(r.root, dest)
       current(branch)
     }
-    const roots = scan ? [dest] : [seed, ...locations.values()]
+    const roots = scan ? [dest] : [solo ? dest : seed, ...locations.values()]
     function checkPreview() {
       if (treeId(file(state, 'private')) !== stamp || reviewStamp(dest) !== preview)
         throw Error('预备验收工作区已变化')
     }
     if (preview) {
       checkPreview()
-      if (!scan) roots.push(dest)
+      if (!reuseSeed) roots.push(dest)
     }
-    const scans = await Promise.allSettled(roots.map((root) => inspect(root, head)))
+    // Check the preview before invoking Git in it. No member writes are
+    // admitted until the source, preview and every member have been checked.
+    const [,scans] = await together(preview ? checkOriginal() : Promise.resolve(),
+      Promise.allSettled(roots.map((root) => inspect(root, head))))
     const [originals, ...members] = scans.map((scan) => {
       if (scan.status === 'rejected') throw scan.reason
       return scan.value
@@ -277,8 +331,8 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     if (preview) {
       // A change while Git was scanning must not become the submitted state.
       checkPreview()
-      if (!scan && delta(baseline, members.pop()!).length) throw Error('预备验收工作区与基线不符')
-    } else if (!scan) duplicate(seed, [dest])
+      if (!reuseSeed && delta(baseline, members.pop()!).length) throw Error('预备验收工作区与基线不符')
+    } else if (!reuseSeed) duplicate(seed, [dest])
     if (scan) for (const src of locations.values()) members.push(scan(src, baseline))
     targets.clear()
     owners.clear()
@@ -302,12 +356,15 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
       checkFiles(src, job)
       if (changed.length) publish(dest, src, changed, () => {})
     }
-    current(branch)
     // Both candidates overlay the same checked seed. Compare *all* delivered
     // digests in both directions: a deletion or a return to the seed also
     // changes the result. A failed assembly must never become the reference.
     const changes = submitted ? delta(accepted, merged) : undefined
-    const next = snapshot({ ...r, root: dest })
+    // All candidate writes have finished. Both trees must still pass their
+    // complete, independent checks before publishing even the manifest.
+    const [,observed] = await together(checkOriginal(),captureWorker({ ...r, root:dest }))
+    checkRoot()
+    const next = observed.full
     // A failed run can be inspected again without executing any write in the original.
     save(file(state, 'candidate.json'), JSON.stringify({ batch, turn, head, submitted: next, tree: treeId(dest) }))
     submitted = next
