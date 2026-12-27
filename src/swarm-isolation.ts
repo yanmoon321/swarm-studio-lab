@@ -191,7 +191,7 @@ function reviewStamp(root: string) {
 }
 
 export async function isolate(r: Repo, batch: string, writers: Map<string, Job>, initial: string,
-  projection?: Projection, restricted=false) {
+  projection?: Projection, restricted=false, opening?:(worker:string)=>void) {
   if (!writers.size) throw Error('缺少开发成员')
   if (
     [
@@ -267,7 +267,9 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
   try {
     branch = current()
     head = branch.split(':')[0]
-    await checkout(r.root, seed)
+    await checkout(r.root, seed, count=>{
+      if (restricted && writers.size===1 && count>=5000) opening?.(file(base,'worker-0'))
+    })
     for (const name of writers.keys()) {
       const dest = file(base, 'worker-' + locations.size)
       locations.set(name, dest)

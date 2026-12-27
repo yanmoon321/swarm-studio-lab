@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { isolate } from './swarm-isolation.js'
+import { sourceBundle } from './swarm-work.js'
 import { slots, verifyReferences } from './admission.js'
 import { planJob } from './dispatch.js'
 import { policyDigest, workerPrompt } from './invocation.js'
@@ -96,13 +97,22 @@ export function development(
       }))
   const writers = new Map<string, Job>()
   let area: Awaited<ReturnType<typeof isolate>> | undefined
+  let starting: {name:string; root:string; sources:ReadonlyMap<string,string>; ready:Promise<void>} | undefined
   let before: ReturnType<typeof capture> | undefined
   function check(j: Job, observed = taskBaselines(r)) {
     if (observed(j.task) !== j.baseline) throw Error('任务书、分支或 HEAD 已变更')
     verifyReferences(r, j, c)
     if (fs.existsSync(cancelFile(r, j.id))) throw Error('实现任务已取消')
   }
-  async function reserve(team: Member[]) {
+  function checkDispatch(j: Job) {
+    check(j)
+    if (policyDigest(config(r), j) !== j.policyDigest) throw Error('派发策略已变化')
+  }
+  async function reserve(team: Member[], opening?: {
+    sources:()=>ReadonlyMap<string,string>|undefined
+    verify:(root:string, files:string[])=>void
+    monitor:(ready:Promise<void>)=>void
+  }) {
     let approved = plans
     if (auto) {
       const selected = team.flatMap((w) => w.files ?? [])
@@ -145,7 +155,29 @@ export function development(
         writers.set(name, job)
       }
     })
-    area = await isolate(r, batch, writers, before!.full, projection, hostTools)
+    // Only overlap the model's first response. Keep the same independent
+    // checkout, complete copy and final original-workspace check.
+    let offer: {root:string;sources:ReadonlyMap<string,string>} | undefined
+    const building = isolate(r, batch, writers, before!.full, projection, hostTools,
+      opening && generated && hostTools && !previous ? root=>{
+        const sources=opening.sources()
+        if (sources) offer={root,sources}
+      } : undefined)
+    if (offer && opening) {
+      const {root,sources}=offer
+      const [{name,job}]=approved
+      const ready=building.then(value=>{
+        const files=job.owns!
+        checkDispatch(job)
+        opening.verify(root,files)
+        const expected=sourceBundle('',files,true,sources)
+        if (!expected || files.length!==sources.size || value.root(name)!==root ||
+            sourceBundle(root,files,true)!==expected) throw Error('作者开场与独立副本不符，停止执行')
+        area=value
+      })
+      starting={name,root,sources,ready}
+      opening.monitor(ready)
+    } else area=await building
     return [...writers].map(([name, job]) => ({
       name,
       id: job.id,
@@ -154,8 +186,7 @@ export function development(
     }))
   }
   function prompt(j: Job) {
-    check(j)
-    if (policyDigest(config(r), j) !== j.policyDigest) throw Error('派发策略已变化')
+    checkDispatch(j)
     j.attempts++
     put(r, j)
     const inline = generated && j.task.startsWith('swarm:')
@@ -261,7 +292,9 @@ export function development(
     })
   }
   return {
+    starting:()=>starting,
     root(name: string) {
+      if (!area && starting) throw Error('开发工作区尚未就绪')
       if (!area && name === 'verifier') throw Error('缺少待验收版本')
       return area?.root(name) ?? r.root
     },

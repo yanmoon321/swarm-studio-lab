@@ -251,6 +251,10 @@ export function planView(root: string, document: string | null, mapHints?: strin
   const { version, view, files, full, newFile } = initial
   return {
     view, files, windowed:!!full, newFile, previous:prior?.current,
+    // Only a closed board handoff with no extra references can start from
+    // memory. It carries no directory, candidate evidence or write handles.
+    authorOpening:()=>document===null && !newFile && !prior && scope?.length===files.length &&
+      scope.every(n=>files.includes(n)) ? new Map<string,string>(JSON.parse(full??view)) : undefined,
     singleChain:()=>!!(full && scope && !newFile && mapHints && singleCallChain(scope,JSON.parse(full),mapHints)),
     literalExamples:()=>full && mapHints ? literalExamples(JSON.parse(full),mapHints,view) : '',
     note: prior ? '未提交改动与已验收交付一致，仅本轮授权有效。'+(newFile ? '本轮授权新建 '+newFile+'。' : '') :
@@ -340,7 +344,7 @@ function files(root: string) {
 
 // The child index describes HEAD. Even staged edits in the parent are plain
 // working files here, so changes can be compared to a fresh copy of the same base.
-export async function checkout(root: string, dest: string): Promise<void> {
+export async function checkout(root: string, dest: string, copying?:(count:number)=>void): Promise<void> {
   if (process.platform === 'win32' && [root, dest].some((p) => path.resolve(p).startsWith('\\\\')))
     throw Error('隔离工作区仅支持本机路径')
   const source = fs.realpathSync.native(root)
@@ -368,6 +372,7 @@ export async function checkout(root: string, dest: string): Promise<void> {
   // The same path can cross MAX_PATH in candidate-1 but not worker-0.
   // Keep all Git readers consistent, including snapshot and repair scans.
   if (process.platform === 'win32') git(target, 'config', '--local', 'core.longpaths', 'true')
+  copying?.(names.size)
   // Explicit file transport creates an independent pack. No shared objects,
   // remote, branch registration, checkout filters, or ref updates in the parent.
   const fetch = execute('git', [

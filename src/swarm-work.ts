@@ -343,13 +343,13 @@ export function sourceBundle(root:string, files:string[], wide=false, snapshots?
   return sourceView(root,files,wide ? 2*1024*1024 : 256*1024,snapshots,wide)
 }
 
-export function trackFiles(root: string, files: string[], emit: Emit, wide = false) {
+export function trackFiles(root: string, files: string[], emit: Emit, wide = false, opening?:ReadonlyMap<string,string>) {
   const limit=wide ? 512*1024 : undefined
   const snapshots = new Map<string, string | null>()
   for (const name of files.slice(0, 32)) {
     const rel = name.split(path.sep).join('/')
     if (!safeRelativePath(rel)) continue
-    const previous = read(root, rel,limit)
+    const previous = opening ? opening.get(rel) : read(root, rel,limit)
     if (previous !== undefined) snapshots.set(rel, previous)
   }
   // A shell can update files without emitting a file_change event. Only

@@ -22,6 +22,7 @@ type ExampleResult = {
 
 type Grants = {
   root: string
+  opening?: {sources:ReadonlyMap<string,string>;ready:Promise<void>}
   files: readonly string[]
   owns?: readonly string[]
   newFile?: string
@@ -362,6 +363,11 @@ export function capabilities(g: Grants) {
     granted = new Set(g.owns ?? [])
   if ([...granted].some((n) => !selected.has(n)) || selected.size > 12 || !selected.size)
     throw Error('缺少可复核的已授权源码视图')
+  const opening=g.opening
+  if (opening && (!granted.size || g.early || g.assert || g.received || g.candidate || g.newFile || g.overlay ||
+      g.examples || g.checkRead || g.windows?.planning ||
+      granted.size!==selected.size || granted.size!==opening.sources.size ||
+      !sourceBundle('',[...granted],!!g.windows,opening.sources))) throw Error('提前开场只允许单人已授权源码')
   let creating=g.newFile
   if (creating!==undefined && (!granted.has(creating) || !sourcePath(creating) || g.early || g.assert ||
       g.received || g.candidate || g.overlay || g.examples || g.windows?.planning ||
@@ -442,7 +448,8 @@ export function capabilities(g: Grants) {
   )
   if (!granted.size) return tools
   const present=[...granted].filter(n=>n!==creating)
-  const initial = new Map(present.length ? retrieve(present) : [])
+  const initial = opening ? new Map(present.map(n=>[n,opening.sources.get(n)!])) :
+    new Map(present.length ? retrieve(present) : [])
   if (initial.size && windows && g.windows?.attach) {
     const packet=windows.open([...initial])
     g.windows.attach(packet,literalExamples([...initial],g.windows.hints,packet))
@@ -690,5 +697,11 @@ export function capabilities(g: Grants) {
         fs.rmSync(snapshot, { recursive: true, force: true })
     }
   }
-  return tools
+  if (!opening) return tools
+  // Even read-only tools and the mailbox wait for the same sealed copy.
+  return tools.map<Capability>(tool=>({...tool,async invoke(args,signal) {
+    signal.throwIfAborted()
+    await opening.ready
+    return tool.invoke(args,signal)
+  }}))
 }
