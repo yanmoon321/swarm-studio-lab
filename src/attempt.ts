@@ -16,7 +16,7 @@ export function startAttempt(
   args: string[],
   cwd: string,
   input: boolean,
-  output: number,
+  output: number | 'pipe',
   log: number,
   warn: (message: string) => void,
 ) {

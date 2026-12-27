@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { workerId } from './actor.js'
 import { cancelFile, put, readJob, record, report, type Job, type Attempt } from './jobs.js'
 import { executable, promptInput } from './providers.js'
+import { agyStream } from './agy-stream.js'
 import { stamp, stopTree, classify, captureWorker } from './runtime.js'
 import { baseline, taskFile } from './policy.js'
 import { startAttempt } from './attempt.js'
@@ -63,6 +64,7 @@ async function attempt(
   const body = '\n下面是任务书原文，无需重复打开任务书或检查其他任务。\n' + taskBody
   const prompt = instruction + body
   const stdin = promptInput(j.provider, args, prompt)
+  const stream = stdin && j.provider === 'agy' ? agyStream(prompt, args) : undefined
   const fd = fs.openSync(log, 'wx', 0o600)
   let output = fd
   const warn = (message: string) => {
@@ -73,8 +75,10 @@ async function attempt(
     let cancelled = false,
       killAt = 0
     if (j.provider !== 'codex') output = fs.openSync(candidate, 'wx', 0o600)
-    scope = startAttempt(j.id, exe, args, r.root, stdin, output, fd, warn)
+    scope = startAttempt(j.id, exe, args, r.root, stdin, stream ? 'pipe' : output, fd, warn)
     const ch = scope.child
+    if (stream) ch.stdout!.on('data', stream.read)
+    let brokenInput = false
     const code = await new Promise<number | null>((resolve, reject) => {
       const limit = c.defaults.timeoutMinutes
       const deadline = limit == null ? Infinity : Date.now() + limit * 60_000
@@ -91,8 +95,8 @@ async function attempt(
       })
       if (!ch.pid) return
       if (ch.stdin) {
-        ch.stdin.on('error', () => {})
-        ch.stdin.end(prompt)
+        ch.stdin.on('error', () => { brokenInput = true })
+        ch.stdin.end(stream?.input ?? prompt)
       }
       j.child = ch.pid
       j.childStamp = stamp(ch.pid)
@@ -122,6 +126,8 @@ async function attempt(
     })
     if (fs.existsSync(cancelFile(r, j.id))) throw Error('任务已取消')
     if (cancelled) throw new AttemptTimeout('任务超时，请检查现场')
+    if (code === 0 && brokenInput) throw Error('本次任务输入未完整发送')
+    if (code === 0 && stream) fs.writeFileSync(output, stream.finish())
     const result = fs.existsSync(candidate) ? text(candidate).trim() : ''
     const diagnostic = j.provider === 'agy' || code !== 0 || !result ? text(log).slice(-8000) : ''
     const denied =

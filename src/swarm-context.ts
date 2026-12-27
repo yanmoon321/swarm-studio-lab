@@ -63,7 +63,7 @@ export function sharedContext(root: string, name: string) {
     if (hash(load(cwd)) !== digest) throw Error('共享需求发生变化，需核对目标后重新规划')
   }
   return {
-    source, check, name,
+    source, check, name, fullLength: full.length,
     marker: (run: string) => '共享需求摘要 ' + hash(JSON.stringify([run, name, digest])),
     remember(dir: string) { save(file(dir, 'context.json'), JSON.stringify({ name })) },
     prefix(cwd: string, resumed: boolean, limit = Infinity, compact = false) {

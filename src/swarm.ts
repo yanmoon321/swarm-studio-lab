@@ -26,6 +26,7 @@ import { briefPost, developerInbox, indexedBoard, readCursor, readReceipts, shar
 import { writerSessions } from './swarm-session.js'
 import { callMetrics } from './swarm-metrics.js'
 import { agyReport } from './swarm-usage.js'
+import { agyStream } from './agy-stream.js'
 import { agyTurnMetrics } from './swarm-agy-metrics.js'
 import type { Entry } from '../web/protocol.js'
 import { constraints } from './swarm-contract.js'
@@ -1020,10 +1021,14 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       prompt += '\n在 functions.exec 内按上述 uri: 格式生成一个用例参数，勿打印长参数。' +
         (targets.length ? '按规则独立精算，如 BigInt(x)*BigInt(y)，按接口编码，安全 Number 勿写成字符串。' : '')
     let authorRoleOffset:number|undefined, otherContracts:(()=>string)|undefined
+    let forcePipe = false
     if (context?.name) {
       const limit = restricted || builtin(route.provider)?.prompt === undefined ? Infinity : argumentPromptLimit - prompt.length - 1
       const compact = !!(v['compact-startup'] && transport && ordinary && !call.extra)
-      const full=context.prefix(root, resumed, limit, compact)
+      // A compressed document must never migrate from a checked reference
+      // onto argv. Pipe the complete first assignment even if compression fits.
+      forcePipe = !resumed && context.fullLength > limit
+      const full=context.prefix(root, resumed, forcePipe ? Infinity : limit, compact)
       // Only first assignments from the host's independent interface plan.
       // Never infer independence or the recipient's scope from Markdown.
       const distribute=preset && compact && restricted && direct && interfaceRules && concise && boundaries &&
@@ -1048,7 +1053,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         (creating ? '首批 edit_source 必须包含此文件，该项仅给 file 和非空完整 text。已有文件仍按原规则修改。' :
           review ? '原始快照不算合并后阅读凭据。新文件的公开接口须有本轮直接执行通过的新反例。' : '请按当前内容继续核对。')
     }
-    const stdin = !restricted && promptInput(route.provider, argv, prompt)
+    const stdin = !restricted && promptInput(route.provider, argv, prompt, forcePipe)
+    const stream = stdin && nativeAgy ? agyStream(prompt, argv) : undefined
     // Independent CLI processes cannot inherit the desktop app's package identity.
     if (codex && process.platform === 'win32') {
       delete env.CODEX_WINDOWS_REGISTERED_CORE
@@ -1057,6 +1063,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     }
     meter?.launch()
     let processToClose: ChildProcess | undefined
+    let brokenInput = false
     let error = ''
     const denied = !restricted && route.provider === 'agy' ? agyDenials() : undefined
     let stdout = ''
@@ -1172,7 +1179,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       processToClose = child
       children.add(child)
       child.once('spawn', () => meter?.spawned())
-      if (receive) {
+      if (stream) child.stdout.on('data', stream.read)
+      else if (receive) {
         child.stdout
           .setEncoding('utf8')
           .on('data', receive)
@@ -1190,7 +1198,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         child.once('error', reject)
         child.once('close', resolve)
       })
-      child.stdin.on('error', () => {}) // A failed CLI can exit before reading its prompt.
+      child.stdin.on('error', () => { brokenInput = true })
       if (job && child.pid) {
         try {
           builds!.started(job, child.pid)
@@ -1200,7 +1208,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           throw e
         }
       }
-      child.stdin.end(stdin ? prompt : undefined)
+      child.stdin.end(stream?.input ?? (stdin ? prompt : undefined))
       return exit
     }
     const timer = setTimeout(() => stop(Error('@' + call.name + ' 超时')), timeout * 1000)
@@ -1217,16 +1225,20 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       scope.candidate?.close()
       native?.assertIdle()
       await scope.packages?.close()
-      const agy = !restricted && route.provider === 'agy'
+      // A bad pipe is not a receipt. Still journal this attempt and check
+      // the workspace and permissions before reporting the transport error.
+      let transportIssue = stdin && brokenInput ? '本次任务输入未完整发送' : ''
+      if (code === 0 && stream && !transportIssue) {
+        try { stdout = stream.finish() }
+        catch { transportIssue = 'Antigravity 流式回执无效或不完整' }
+      }
+      const agy = nativeAgy
+      const report = agy && (meter || session) && !transportIssue ? agyReport(stdout) : undefined
       let agyContinuation
-      if (agy && (meter || session)) {
-        const report = agyReport(stdout)
-        if (code === 0) session?.observeAgy(report)
-        if (report && (!resumed || session?.agyPrevious?.id === report.id)) {
-          const measured = measureAgy?.(report, session?.agyPrevious)
-          if (measured) meter?.envelope(measured.usage)
-          if (code === 0) agyContinuation = measured?.agyContinuation
-        }
+      if (report && (!resumed || session?.agyPrevious?.id === report.id)) {
+        const measured = measureAgy?.(report, session?.agyPrevious)
+        if (measured) meter?.envelope(measured.usage)
+        if (code === 0) agyContinuation = measured?.agyContinuation
       }
       if (meter) work({ kind: 'run', detail: '调用统计 ' + JSON.stringify({
         id: call.id, code, resumed, promptBytes: Buffer.byteLength(prompt), ...meter.finish(true),
@@ -1257,6 +1269,11 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
         work({ kind: 'blocked', detail: 'Antigravity 非交互工具权限被拒绝' })
         throw Error('@' + call.name + ' 的 Antigravity 非交互工具权限被拒绝，不能确认交付')
       }
+      if (transportIssue) {
+        work({ kind: 'error', detail: transportIssue })
+        throw Error('@' + call.name + ' ' + transportIssue)
+      }
+      if (agy) session?.observeAgy(report)
       scope.gate?.assertReady()
       if (concise) stdout = delivery(stdout,() => {
         const checked = signed?.receipt(root)

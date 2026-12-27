@@ -1,6 +1,6 @@
 // Numeric data only. These counters cannot authorize tools, certify a check,
 // settle a subscription bill or substitute for the independent review.
-import { visit } from 'jsonc-parser'
+import { agyDocument } from './agy-stream.js'
 
 export type Usage = Record<string, number>
 type Window = { used: number; size: number }
@@ -43,34 +43,7 @@ export function plusUsage(prior: Usage | undefined, current: Usage): Usage {
 export type AgyReport = { id: string; turns: number; usage?: Usage }
 export function agyReport(stdout: string): AgyReport | undefined {
   try {
-    const keys: Set<string>[] = []
-    const fail = () => {
-      throw Error()
-    }
-    const enter = () => {
-      if (keys.length >= 64) fail()
-      keys.push(new Set())
-    }
-    const leave = () => {
-      keys.pop()
-    }
-    visit(
-      stdout,
-      {
-        onObjectBegin: enter,
-        onObjectEnd: leave,
-        onArrayBegin: enter,
-        onArrayEnd: leave,
-        onObjectProperty(key) {
-          const current = keys.at(-1)
-          if (!current || current.has(key)) return fail()
-          current.add(key)
-        },
-        onError: fail,
-      },
-      { disallowComments: true },
-    )
-    const doc = JSON.parse(stdout)
+    const doc = agyDocument(stdout)
     if (
       doc?.status !== 'SUCCESS' ||
       typeof doc.conversation_id !== 'string' ||

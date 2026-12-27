@@ -218,13 +218,44 @@ export function parameters(provider: Provider, state: string, options: LaunchOpt
   return args
 }
 
-// Append the prompt only for argument-based CLIs. Return true for stdin transport.
+// Keep the ordinary launch shape, including custom adapters. Select a pipe
+// before launching a supported CLI, never by retrying a submitted turn.
 export const argumentPromptLimit = process.platform === 'win32' ? 12000 : 30000
-export function promptInput(provider: Provider, args: string[], prompt: string) {
+function pipeMode(provider: Provider, args: string[]) {
+  if (args.includes('--input-format')) return
+  if (provider === 'opencode') return args.includes('run') ? 'keep' : undefined
+  if (provider === 'copilot') return args.includes('--silent') && args.at(-1) === '-p' ? 'omit' : undefined
+  const output = args.indexOf('--output-format')
+  if (output < 0 || !['text', 'json'].includes(args[output + 1])) return
+  if (provider === 'cursor') return args.at(-1) === '--print' ? 'keep' : undefined
+  if (args.at(-1) !== '-p') return
+  if (provider === 'claude') return 'keep'
+  if (provider === 'gemini' || provider === 'qwen') return 'omit'
+  if (provider === 'agy') return 'events'
+  return undefined
+}
+export function promptInput(provider: Provider, args: string[], prompt: string, forcePipe = false) {
   if (provider === 'codex') args.push('-')
   else if (builtin(provider)?.prompt !== undefined) {
-    if (prompt.length > argumentPromptLimit)
-      throw Error('任务书太长，请拆分或精简')
+    if (forcePipe || prompt.length > argumentPromptLimit) {
+      const mode = pipeMode(provider, args)
+      if (!mode) throw Error('任务书太长，当前平台没有可用的长输入通道')
+      // Gemini and Qwen truncate piped input above 8 MiB. Use a bounded
+      // transport across providers and reject before any content can be lost.
+      if (Buffer.byteLength(prompt) > 8 * 1024 * 1024 || /[\0\p{Cs}]/u.test(prompt))
+        throw Error('任务书太长或无法无损编码为 UTF-8')
+      if (mode === 'events') {
+        if (!args.includes('--sandbox')) throw Error('缺少 Antigravity 沙箱参数')
+        // -p consumes an argument and is incompatible with the NDJSON reader.
+        args.splice(-1, 1, '--input-format', 'stream-json')
+        args[args.indexOf('--output-format') + 1] = 'stream-json'
+      } else if (mode === 'omit') {
+        // Gemini, Qwen and Copilot take a prompt argument after -p. Claude
+        // and Cursor keep their print flag. OpenCode keeps the run command.
+        args.pop()
+      }
+      return true
+    }
     args.push(prompt)
     return false
   }
