@@ -61,6 +61,8 @@ struct Hello {
     #[serde(default)]
     board_cursor: bool,
     #[serde(default)]
+    executor_prompts: bool,
+    #[serde(default)]
     publish_guard: bool,
     #[serde(default)]
     role_context: Vec<String>,
@@ -89,6 +91,7 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
         .map_err(|e| e.to_string())?;
     let Hello {
         board_cursor,
+        executor_prompts,
         publish_guard,
         role_context,
         compact_agy_writers,
@@ -137,6 +140,7 @@ fn dispatch(socket: TcpStream, token: &str, store: Store) -> Result<()> {
     });
     let mut engine = Swarm {
         board_cursor,
+        executor_prompts,
         publish_guard,
         role_context,
         compact_agy_writers,

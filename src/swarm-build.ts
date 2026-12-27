@@ -190,7 +190,7 @@ export function development(
     j.attempts++
     put(r, j)
     const inline = generated && j.task.startsWith('swarm:')
-    const instruction = workerPrompt(r, c, j, inline)
+    const instruction = workerPrompt(r, c, j, inline ? 'board' : 'swarm')
     if (inline) return instruction
     return (
       instruction +

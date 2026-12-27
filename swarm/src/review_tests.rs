@@ -103,6 +103,7 @@ fn cohort(
         develop: true,
         planning_writes: false,
         board_cursor: true,
+        executor_prompts: false,
         publish_guard: false,
         role_context: Vec::new(),
         compact_agy_writers: false,
