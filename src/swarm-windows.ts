@@ -294,6 +294,28 @@ export function reviewDependencies(deps: NodeDependencies) {
   return { grant, close }
 }
 
+// Only inspect the private projection. A nested Vite takes precedence over
+// its sibling in the installation (including pnpm's virtual store).
+// Vite 7's Rollup/esbuild need child pipes unavailable in this AppContainer.
+function threadedVitest(deps: string) {
+  function matches(dir: string, name: string, version: RegExp) {
+    const file = fs.realpathSync.native(path.join(dir, 'package.json'))
+    if (!file.startsWith(deps + path.sep)) return false
+    const stat = fs.lstatSync(file)
+    if (!stat.isFile() || stat.size > 64 * 1024) return false
+    const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return pkg?.name === name && typeof pkg.version === 'string' && version.test(pkg.version)
+  }
+  try {
+    const dir = fs.realpathSync.native(path.join(deps, 'vitest'))
+    if (!matches(dir, 'vitest', /^[45]\./)) return false
+    const nested = path.join(dir, 'node_modules', 'vite')
+    return matches(fs.existsSync(nested) ? nested : path.join(path.dirname(dir), 'vite'), 'vite', /^8\./)
+  } catch {
+    return false // An unknown installation keeps the normal fixed tool command.
+  }
+}
+
 // A preserved pnpm alias otherwise resolves "../sibling" relative to
 // node_modules. For project commands also let pnpm's installed packages
 // resolve their own private dependencies from their staged physical paths.
@@ -364,11 +386,11 @@ export async function windowsBox(
     })
     // LPAC cannot stat the drive root. Never grant access to host ancestors
     // for module resolution. Guest paths are canonicalized by the worker.
+    const vitest = node && command[1] === '/node_modules/vitest/vitest.mjs'
+    const threaded = vitest && root && grant && threadedVitest(deps)
     if (node) {
       if (root && grant) {
-        // Dedicated tool entrypoints keep their original loader. Inspect
-        // only already staged objects, never the host install or a storeDir.
-        const store = !command[1]?.startsWith('/node_modules/') &&
+        const store = (threaded || !command[1]?.startsWith('/node_modules/')) &&
           fs.lstatSync(path.join(work,'pnpm-lock.yaml'), { throwIfNoEntry: false })?.isFile() === true &&
           fs.lstatSync(path.join(deps,'.pnpm'), { throwIfNoEntry: false })?.isDirectory() === true
         if (store || grant.workspaces) args.unshift('--import', modulePaths(store))
@@ -400,8 +422,18 @@ export async function windowsBox(
         : '--experimental-test-isolation=none'
       args.push(flag)
     }
-    if (node && command[1] === '/node_modules/vitest/vitest.mjs')
-      args.push('--pool=threads', '--maxWorkers=4')
+    if (vitest) args.push('--pool=threads', '--maxWorkers=4')
+    if (threaded) {
+      // Vitest supplies its own worker execArgv. Preserve those project
+      // options while giving threads the same symlink policy as the main
+      // guest. No host NODE_OPTIONS or project strings enter the preload.
+      args.unshift('--import', 'data:text/javascript,' + encodeURIComponent(
+        "process.env.NODE_OPTIONS='--preserve-symlinks --preserve-symlinks-main'"))
+      // Middleware only, no listener. A literal address avoids Vite's
+      // localhost DNS lookup without granting network access.
+      // Load the project's config without bundling into read-only .vite-temp.
+      args.push('--api.middlewareMode', '--api.host=127.0.0.1', '--configLoader=native')
+    }
     const left = deadline - Date.now()
     if (left < 1) throw refused()
     signal.throwIfAborted()
