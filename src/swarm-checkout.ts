@@ -7,7 +7,7 @@ import { file, hash, meta, runtimeDir } from './workspace.js'
 import { generatedGuide } from './managed-instructions.js'
 import { bundledSkills } from './skills.js'
 import { sourceBundle, sourcePath, sourceView } from './swarm-work.js'
-import { literalExamples, sourceOpening } from './swarm-source.js'
+import { literalExamples, singleCallChain, sourceOpening } from './swarm-source.js'
 
 export type VerifiedBase = { current: string; check(root: string, status: string[]): boolean }
 
@@ -251,6 +251,7 @@ export function planView(root: string, document: string | null, mapHints?: strin
   const { version, view, files, full, newFile } = initial
   return {
     view, files, windowed:!!full, newFile, previous:prior?.current,
+    singleChain:()=>!!(full && scope && !newFile && mapHints && singleCallChain(scope,JSON.parse(full),mapHints)),
     literalExamples:()=>full && mapHints ? literalExamples(JSON.parse(full),mapHints,view) : '',
     note: prior ? '未提交改动与已验收交付一致，仅本轮授权有效。'+(newFile ? '本轮授权新建 '+newFile+'。' : '') :
       newFile ? '已授权新建 '+newFile+'，原工作区没有此文件。其余选中源码均已跟踪。' : mapHints !== undefined

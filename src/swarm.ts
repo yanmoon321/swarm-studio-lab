@@ -607,7 +607,8 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       const snapshot = planFiles ?? planView(root,opening.name,mapHints)
       const planned = contracts && interfacePlan(team.scope,contracts.estimates,team.mode,peers,routes.capacity(route.provider))
       const prepared = planned ?? (snapshot && team.direct && !contracts ? directPlan(team.scope,opening.source,
-        snapshot.view,snapshot.windowed,{fixedSolo:team.fixed===1,boardGoal:opening.name===null}) : undefined)
+        snapshot.view,snapshot.windowed,{fixedSolo:team.fixed===1,boardGoal:opening.name===null,
+          singleChain:preset && isolated==='all' && team.mode==='auto' ? snapshot.singleChain : undefined}) : undefined)
       if (snapshot && prepared && routes.permitsDirect(prepared.workers, !!preset && isolated === 'all')) {
         team.check(prepared.workers)
         opening.check()

@@ -57,15 +57,13 @@ export function teamPolicy(r: Repo, requested: string | undefined, configured: W
 // gets line ranges, never a copy of the private document. Unsupported layouts,
 // excessive size or ambiguity delegate the entire plan to the coordinator.
 export function directPlan(scope: string[], document: string, inventory: string, windowed=false,
-  options: { fixedSolo?: boolean; boardGoal?: boolean } = {}) {
+  options: { fixedSolo?: boolean; boardGoal?: boolean; singleChain?:()=>boolean } = {}) {
   if (!scope.length || scope.length > 6 || Buffer.byteLength(document) > 4096) return
   const view = new Map<string,string>(JSON.parse(inventory))
   const paths = mentionedPaths(document)
   if (!scope.every(p => view.has(p) && paths.has(p))) return
   const sourceLines = scope.reduce((n,p) => n + view.get(p)!.split('\n').length, 0)
-  // A window is not an estimate. Only an explicit one-writer assignment
-  // removes the need to decide how to partition multiple large sources.
-  if (windowed ? scope.length > (options.fixedSolo ? 5 : 1) : sourceLines > 240) return
+  if (windowed ? scope.length > 5 : sourceLines > 240) return
   const clauses: string[] = []
   const lines = document.split(/\r?\n/)
   let heading: number | undefined
@@ -81,6 +79,9 @@ export function directPlan(scope: string[], document: string, inventory: string,
     heading = undefined
   }
   if (heading !== undefined || !clauses.length) return
+  // Do not estimate work from fragment lengths. Only the host can supply
+  // the optional full-source check for an eligible automatic assignment.
+  if (windowed && scope.length>1 && !options.fixedSolo && !options.singleChain?.()) return
   return {
     constraints:constraints(clauses),
     workers:[{name:'author', task:'按共享需求完整实现所有授权文件，逐项自测并核对交付范围。集成必验由运行时执行。',files:[...scope]}],

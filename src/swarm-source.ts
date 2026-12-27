@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
+import path from 'node:path'
 import { hash } from './workspace.js'
 
 // Parse data, never load a target project's modules, plugins or tsconfig.
@@ -29,6 +30,103 @@ export function declarations(file:string, body:string, exported = true) {
     }
   }
   return {unit,imports,symbols}
+}
+
+// A scheduling hint for one closed set of large modules. Use full sources
+// already held by the host, never the clipped opening, tsconfig or plugins.
+// A common entry point with independent children is not a chain.
+export function singleCallChain(scope:readonly string[], rows:[string,string][], goal:string) {
+  if (scope.length<2 || scope.length>5 || new Set(scope).size!==scope.length ||
+      /互不依赖|(?:独立|分别)(?:实现|开发|修改)|并行|分工|协作|\b(?:independently|unrelated|separately|in parallel)\b/i.test(goal) ||
+      scope.some(n=>!/\.[cm]?[jt]s$/.test(n) || /\.d\.[cm]?ts$/.test(n))) return false
+  try {
+    const ts:typeof import('typescript')=local('typescript')
+    const bodies=new Map(rows)
+    const units=new Map<string,NonNullable<ReturnType<typeof declarations>>>()
+    for (const name of scope) {
+      const body=bodies.get(name)
+      const parsed=body && declarations(name,body)
+      if (!parsed) return false
+      units.set(name,parsed)
+    }
+    // Let TypeScript resolve lexical bindings, including shadowed parameters.
+    // All module lookup is closed over the exact in-memory host selection.
+    const program=ts.createProgram([...scope],{
+      allowJs:true, target:ts.ScriptTarget.Latest, noResolve:true, noLib:true, types:[], noEmit:true,
+    },{
+      getSourceFile:n=>units.get(n)?.unit, getDefaultLibFileName:()=>'', writeFile:()=>{},
+      getCurrentDirectory:()=>'', getCanonicalFileName:n=>n, useCaseSensitiveFileNames:()=>true,
+      getNewLine:()=>'\n', fileExists:n=>units.has(n), readFile:n=>units.has(n)?bodies.get(n):undefined,
+    })
+    const checker=program.getTypeChecker()
+    type Fn=import('typescript').FunctionDeclaration
+    const functions=new Map<Fn,string>()
+    const edges=new Map<Fn,Set<Fn>>()
+    for (const [name,{symbols}] of units) for (const matches of symbols.values()) {
+      const [fn]=matches
+      if (matches.size===1 && ts.isFunctionDeclaration(fn) && fn.body && fn.name &&
+          !ts.getModifiers(fn)?.some(m=>m.kind===ts.SyntaxKind.DefaultKeyword)) functions.set(fn,name)
+    }
+    for (const [name,{imports}] of units) {
+      const callers=[...functions.keys()].filter(fn=>functions.get(fn)===name)
+      if (!callers.length) return false
+      const requests=scope.length===2 ? goal.split(/\r?\n/).filter(line=>{
+        const identifiers=new Set(line.replaceAll(name,' ').match(/[a-z_$][\w$]*/gi))
+        return line.includes(name) && callers.some(fn=>identifiers.has(fn.name!.text))
+      }) : []
+      const bindings=new Map<import('typescript').Symbol,Fn>()
+      for (const {moduleSpecifier,importClause:c} of imports) {
+        if (!ts.isStringLiteral(moduleSpecifier) || !/^\.{1,2}\//.test(moduleSpecifier.text) ||
+            !c?.namedBindings || c.isTypeOnly || !ts.isNamedImports(c.namedBindings)) continue
+        const target=path.posix.join(path.posix.dirname(name),moduleSpecifier.text)
+        const candidates=scope.filter(n=>n===target || n===target.replace(/\.([cm]?)js$/,'.$1ts'))
+        if (candidates.length!==1 || candidates[0]===name) continue
+        const source=units.get(candidates[0])!
+        for (const item of c.namedBindings.elements) {
+          const symbol=checker.getSymbolAtLocation(item.name)
+          const match=source.symbols.get((item.propertyName??item.name).text)
+          if (item.isTypeOnly || !symbol || symbol.declarations?.length!==1 || match?.size!==1) continue
+          const [fn]=match
+          if (!ts.isFunctionDeclaration(fn) || !functions.has(fn)) continue
+          bindings.set(symbol,fn)
+          // Existing imports may be intentionally unused in a stub. Only
+          // honor an explicit reuse request in the named consumer's clause.
+          if (requests.some(line=>
+            [...line.matchAll(/(?:^|[，,；;。]\s*)(?:复用\s*|reuse\s+)([a-z_$][\w$]*)(?![\w$]|\.[\w$])/gi)]
+              .some(m=>m[1]===item.name.text))) return true
+        }
+      }
+      if (!bindings.size) continue
+      for (const fn of callers) {
+        const calls=new Set<Fn>()
+        function visit(node:import('typescript').Node) {
+          if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+            const symbol=checker.getSymbolAtLocation(node.expression)
+            const callee=symbol && bindings.get(symbol)
+            if (callee) calls.add(callee)
+          }
+          ts.forEachChild(node,visit)
+        }
+        visit(fn.body!)
+        if (calls.size) edges.set(fn,calls)
+      }
+    }
+    // At most 2^5 subsets per function, even for dense call graphs.
+    const visited=new Map<Fn,Set<number>>()
+    function covers(fn:Fn, mask:number):boolean {
+      const bit=1<<scope.indexOf(functions.get(fn)!)
+      if (mask&bit) return false
+      const next=mask|bit
+      if (next===(1<<scope.length)-1) return true
+      const paths=visited.get(fn)??new Set<number>()
+      if (paths.has(next)) return false
+      paths.add(next)
+      visited.set(fn,paths)
+      for (const callee of edges.get(fn)??[]) if (covers(callee,next)) return true
+      return false
+    }
+    return [...edges.keys()].some(fn=>covers(fn,0))
+  } catch { return false }
 }
 
 // Read only the complete baseline already delivered to the independent
