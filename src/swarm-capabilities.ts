@@ -58,6 +58,25 @@ type Grants = {
 }
 const string = z.string()
 const names = z.array(string.max(33))
+
+// Only identify an omitted array wrapper. The probe must match the exact
+// current schema, is never dispatched, and cannot grant access to its path.
+class ListInputError extends Error {
+  constructor(name: string, readonly field: 'files' | 'edits', readonly path: string) {
+    super('工具参数不符合本轮约束 ' + name)
+  }
+}
+function checkListInput(name: string, schema: z.ZodObject, args: unknown) {
+  const field = name === 'read_source' ? 'files' : name === 'edit_source' ? 'edits' : undefined
+  if (!field || !args || typeof args !== 'object' || Array.isArray(args) || !Object.hasOwn(args, field)) return
+  const item = (args as Record<string, unknown>)[field]
+  if (Array.isArray(item) || (field === 'edits' && Object.keys(args).length !== 1)) return
+  const probe = { ...args, [field]: [item] }
+  const checked = schema.safeParse(probe)
+  if (!checked.success || !isDeepStrictEqual(checked.data, probe)) return
+  const path = field === 'files' ? item : (item as {file: string}).file
+  if (typeof path === 'string') throw new ListInputError(name, field, path)
+}
 function capability<T extends z.ZodObject>(
   name: string,
   description: string,
@@ -73,6 +92,7 @@ function capability<T extends z.ZodObject>(
     async invoke(args, signal) {
       signal.throwIfAborted()
       const parsed = schema.safeParse(args)
+      if (!parsed.success) checkListInput(name, schema, args)
       if (!parsed.success || !isDeepStrictEqual(args, parsed.data)) throw Error('工具参数不符合本轮约束 ' + name)
       return run(parsed.data, signal)
     },
@@ -170,7 +190,7 @@ export function reviewInventory(requireDelivery=false) {
 
 class SelftestSelectionError extends Error {}
 
-// One navigation correction and one self-test selection correction per
+// At most one navigation correction and one edit/self-test correction per
 // invocation. Never replay an operation or reinterpret ambiguous arguments.
 export function memberCapabilities(g: Grants): Capability[] {
   let corrected = false, navigationCorrected = false
@@ -181,6 +201,16 @@ export function memberCapabilities(g: Grants): Capability[] {
         return await tool.invoke(args, signal)
       } catch (error) {
         signal.throwIfAborted()
+        if (error instanceof ListInputError) {
+          const read = error.field === 'files'
+          if (!g.owns?.length || g.early || g.assert || g.received || g.checkRead ||
+              !(read ? g.files : g.owns).includes(error.path) || (!read && g.draft?.busy?.()) ||
+              (read ? navigationCorrected : corrected)) throw error
+          if (read) navigationCorrected = true
+          else corrected = true
+          g.work({kind:'run', detail:'作者工具未执行 · ' + tool.name + ' · ' + error.field + ' 须为数组'})
+          return JSON.stringify({applied:false, executed:false, reason:error.field + ' 须为数组。'})
+        }
         if (tool.name === 'read_source') {
           if (navigationCorrected || !(error instanceof SourceQueryError)) throw error
           navigationCorrected = true
@@ -618,7 +648,7 @@ export function capabilities(g: Grants) {
         } else if (before !== undefined || after !== undefined) throw new SelftestSelectionError('仅 reuse:true 复跑时允许 before 和 after。提交完整 script 时去掉这两项。')
         if (script === undefined && !g.examples) {
           const pending = g.draft?.wait?.()
-          if (!pending) throw Error('还没有需要等待的写后检查')
+          if (!pending) throw new SelftestSelectionError('还没有需要等待的写后检查。本次未执行，独立自测需要 script 或已执行脚本的 reuse:true。')
           return JSON.stringify({ publicTests:await pending })
         }
         if (checks !== undefined) {
