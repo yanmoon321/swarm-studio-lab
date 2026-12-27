@@ -295,21 +295,23 @@ export function reviewDependencies(deps: NodeDependencies) {
 }
 
 // A preserved pnpm alias otherwise resolves "../sibling" relative to
-// node_modules. Only normalize file URLs that actually land in the staged
-// work tree. No host paths, package strings or task inputs in the preload.
-const localModules = 'data:text/javascript,' + encodeURIComponent(`
+// node_modules. For project commands also let pnpm's installed packages
+// resolve their own private dependencies from their staged physical paths.
+// Never put host paths, package names or task inputs into this preload.
+const modulePaths = (store: boolean) => 'data:text/javascript,' + encodeURIComponent(`
 import { registerHooks } from 'node:module'
 import { realpathSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { resolve, sep } from 'node:path'
 const root = pathToFileURL(process.cwd() + sep).href
 const modules = pathToFileURL(resolve('..','node_modules') + sep).href
+const store = ${store} && pathToFileURL(resolve('..','node_modules','.pnpm') + sep).href
 registerHooks({resolve(specifier, context, next) {
   const result = next(specifier, context)
   if (!result.url.startsWith(modules)) return result
   const url = new URL(result.url)
   const actual = pathToFileURL(realpathSync.native(fileURLToPath(url)))
-  if (!actual.href.startsWith(root)) return result
+  if (!actual.href.startsWith(root) && !(store && actual.href.startsWith(store))) return result
   url.pathname = actual.pathname
   return { ...result, url: url.href }
 }})
@@ -363,7 +365,14 @@ export async function windowsBox(
     // LPAC cannot stat the drive root. Never grant access to host ancestors
     // for module resolution. Guest paths are canonicalized by the worker.
     if (node) {
-      if (root && grant?.workspaces) args.unshift('--import', localModules)
+      if (root && grant) {
+        // Dedicated tool entrypoints keep their original loader. Inspect
+        // only already staged objects, never the host install or a storeDir.
+        const store = !command[1]?.startsWith('/node_modules/') &&
+          fs.lstatSync(path.join(work,'pnpm-lock.yaml'), { throwIfNoEntry: false })?.isFile() === true &&
+          fs.lstatSync(path.join(deps,'.pnpm'), { throwIfNoEntry: false })?.isDirectory() === true
+        if (store || grant.workspaces) args.unshift('--import', modulePaths(store))
+      }
       args.unshift('--preserve-symlinks', '--preserve-symlinks-main')
     } else {
       // ._pth pins the Python installation to this trusted copy. Only the
