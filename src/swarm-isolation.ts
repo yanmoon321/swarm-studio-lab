@@ -4,7 +4,7 @@ import { promisify } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 import { project, type Projection } from './swarm-projection.js'
-import { checkout } from './swarm-checkout.js'
+import { checkout, checkRetainedLinks } from './swarm-checkout.js'
 import { sourceBundle } from './swarm-work.js'
 import { publish } from './swarm-publish.js'
 import { covers } from './ownership.js'
@@ -217,13 +217,14 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
   let submitted = ''
   const targets = new Map<string, string>()
   const owners = new Map<string, string>()
+  let links: Awaited<ReturnType<typeof checkout>>
   let accepted = new Map<string, string>()
   const allocation = () => JSON.stringify([...writers].map(([name, j]) =>
     [name, j.id, j.task, j.baseline, j.owns, j.directories]))
   const assigned = allocation()
   function authorize(name: string, n: string) {
     const job = writers.get(name)
-    if (!job || !covers(job, n) || /^(?:\.agent-workflow|\.codex|\.agents|\.claude)(?:\/|$)/i.test(n))
+    if (!job || !covers(job, n) || links?.has(n) || /^(?:\.agent-workflow|\.codex|\.agents|\.claude)(?:\/|$)/i.test(n))
       throw Error('@' + name + ' 修改了未分配的文件 ' + n)
   }
   function checkFiles(root: string, job: Job) {
@@ -239,6 +240,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
   }
   function current(expected?: string) {
     checkRoot()
+    links?.check(r.root)
     const revision = signature(r.root)
     if ((expected && revision !== expected) || snapshot(r) !== initial) throw Error('原工作区已变化，停止写回')
     return revision
@@ -247,6 +249,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
   // staged and working-byte digests while independent private reads run.
   function checkOriginal() {
     checkRoot()
+    links?.check(r.root)
     if (signature(r.root)!==branch) throw Error('原工作区已变化，停止写回')
     return captureWorker(r).then(observed=>{
       if (observed.full!==initial) throw Error('原工作区已变化，停止写回')
@@ -267,9 +270,13 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
   try {
     branch = current()
     head = branch.split(':')[0]
-    await checkout(r.root, seed, count=>{
+    links = await checkout(r.root, seed, count=>{
       if (restricted && writers.size===1 && count>=5000) opening?.(file(base,'worker-0'))
     })
+    const reserved = links?.has
+    if (reserved && ([...writers.values()].some(job => job.owns?.some(reserved)) ||
+        projection?.files.some(reserved) || (projection?.document && reserved(projection.document))))
+      throw Error('符号链接记录不能作为开发或投影文件')
     for (const name of writers.keys()) {
       const dest = file(base, 'worker-' + locations.size)
       locations.set(name, dest)
@@ -314,7 +321,8 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     if (reuseSeed && turn > 1) {
       // Keep the failed candidate intact. Reconstruct from the same pinned
       // original, never from a previous turn's (possibly reverted) writes.
-      await checkout(r.root, dest)
+      const rebuilt = await checkout(r.root, dest)
+      if (rebuilt?.fingerprint !== links?.fingerprint) throw Error('返工前链接记录已变化')
       current(branch)
     }
     const roots = scan ? [dest] : [solo ? dest : seed, ...locations.values()]
@@ -326,6 +334,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
       checkPreview()
       if (!reuseSeed) roots.push(dest)
     }
+    for (const dir of roots) links?.check(dir, true)
     // Check the preview before invoking Git in it. No member writes are
     // admitted until the source, preview and every member have been checked.
     const [,scans] = await together(preview ? checkOriginal() : Promise.resolve(),
@@ -371,9 +380,11 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     // complete, independent checks before publishing even the manifest.
     const [,observed] = await together(checkOriginal(),captureWorker({ ...r, root:dest }))
     checkRoot()
+    links?.check(dest)
     const next = observed.full
     // A failed run can be inspected again without executing any write in the original.
-    save(file(state, 'candidate.json'), JSON.stringify({ batch, turn, head, submitted: next, tree: treeId(dest) }))
+    save(file(state, 'candidate.json'), JSON.stringify({ batch, turn, head, submitted: next, tree: treeId(dest),
+      linkIndex: links?.fingerprint }))
     submitted = next
     accepted = merged
     candidate = dest
@@ -395,6 +406,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     if (root !== candidate || submitted !== observed) throw Error('验收范围与当前候选不符')
     const tree = treeId(root)
     const after = await inspect(root, head)
+    links?.check(root, true)
     const names = delta(baseline, after).sort()
     if (candidate !== root || treeId(root) !== tree || publication !== publicationDigest() ||
         submitted !== observed || names.length !== targets.size ||
@@ -415,6 +427,8 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     publicationDigest()
     function unchanged() {
       current(branch)
+      links?.check(r.root, true)
+      links?.check(candidate, true)
       if (
         signature(candidate).split(':')[0] !== head ||
         snapshot({ ...r, root: candidate }) !== submitted
@@ -466,7 +480,7 @@ export function retained(r: Repo, previous: string, expectedTurn?: number) {
   const state = file(r.state, 'swarm/' + previous)
   const meta = file(state, 'candidate.json')
   if (!fs.existsSync(meta) || !fs.existsSync(file(state, 'private'))) return
-  const { batch, turn, head, submitted, tree, assembling } = JSON.parse(fs.readFileSync(meta, 'utf8'))
+  const { batch, turn, head, submitted, tree, assembling, linkIndex } = JSON.parse(fs.readFileSync(meta, 'utf8'))
   if (assembling) return
   if (!Number.isSafeInteger(turn) || turn < 1) throw Error('候选版本编号无效')
   if ((batch !== undefined && batch !== previous) || (expectedTurn !== undefined && expectedTurn !== turn))
@@ -476,6 +490,7 @@ export function retained(r: Repo, previous: string, expectedTurn?: number) {
   if ((tree !== undefined && tree !== treeId(root)) ||
       git(root, 'rev-parse', 'HEAD') !== head || snapshot({ ...r, root }) !== submitted)
     throw Error('保留的验收版本已变化')
+  checkRetainedLinks(root, linkIndex)
   return root
 }
 

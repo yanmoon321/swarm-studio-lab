@@ -8,6 +8,7 @@ import { generatedGuide } from './managed-instructions.js'
 import { bundledSkills } from './skills.js'
 import { sourceBundle, sourcePath, sourceView } from './swarm-work.js'
 import { literalExamples, singleCallChain, sourceOpening } from './swarm-source.js'
+import { plainLinks } from './swarm/workspace/git-links.js'
 
 export type VerifiedBase = { current: string; check(root: string, status: string[]): boolean }
 
@@ -126,6 +127,8 @@ function mappedView(cwd: string, document: string | null, hints: string, merged:
   const index = git(cwd, 'ls-files', '-v', '--stage', '-z', '--', '.',
     ':(top,exclude,icase,literal)' + meta).split('\0').filter(Boolean)
   if (index.length > 50000) return
+  const links = plainLinks(cwd, index, git)
+  if (links && ((document && links.has(document)) || scope?.some(links.has))) return
   const tracked = new Set<string>()
   const names: string[] = []
   const counts = new Map<string,number>()
@@ -133,10 +136,10 @@ function mappedView(cwd: string, document: string | null, hints: string, merged:
   if (prior && (merged || !scope?.length || !prior.check(cwd,status))) return
   const withheld = new Set(prior ? status.map(s=>s.slice(3)).filter(n=>!scope!.includes(n)) : [])
   for (const entry of index) {
-    const name = entry.match(/^H 100(?:644|755) [0-9a-f]+ 0\t(.+)$/)?.[1]
+    const name = entry.match(/^H (?:100644|100755|120000) [0-9a-f]+ 0\t(.+)$/)?.[1]
     if (!name || tracked.has(name.toLowerCase())) return
     tracked.add(name.toLowerCase())
-    if (withheld.has(name)) continue
+    if (links?.has(name) || withheld.has(name)) continue
     if (name !== document && sourcePath(name) && !/(?:^|\/)(?:node_modules|vendor|dist|target)\//i.test(name)) {
       names.push(name)
       const key = path.posix.basename(name)
@@ -323,9 +326,10 @@ function files(root: string) {
   const names = new Set<string>()
   // The explicit tag keeps untracked filenames distinct from staged metadata.
   // Read both sets with one index load, including mode checks for tracked paths.
-  const rows = git(root, 'ls-files', '-t', '--stage', '--others', '--exclude-standard',
-    '-z', '--', '.', ':(top,exclude,icase,literal)' + runtimeDir)
-  for (const row of rows.split('\0')) {
+  const rows = git(root, 'ls-files', '-v', '--stage', '--others', '--exclude-standard',
+    '-z', '--', '.', ':(top,exclude,icase,literal)' + runtimeDir).split('\0')
+  const links = plainLinks(root, rows, git)
+  for (const row of rows) {
     if (!row) continue
     const entry = row.slice(2)
     if (row.startsWith('? ')) {
@@ -336,15 +340,19 @@ function files(root: string) {
     if (!/^[0-7]{6} [a-f0-9]+ [0-3]\t/.test(entry)) throw Error('无法识别 Git 索引记录')
     const name = entry.slice(entry.indexOf('\t') + 1)
     if (entry.startsWith('160000 ')) throw Error('隔离工作区不支持子模块 ' + name)
-    if (entry.startsWith('120000 ')) throw Error('隔离工作区不支持符号链接 ' + name)
     names.add(name)
   }
-  return names
+  return { names, links }
+}
+
+export function checkRetainedLinks(root: string, fingerprint?: string) {
+  const rows = git(root, 'ls-files', '-v', '--stage', '-z').split('\0')
+  if (plainLinks(root, rows, git)?.fingerprint !== fingerprint) throw Error('候选链接记录已变化')
 }
 
 // The child index describes HEAD. Even staged edits in the parent are plain
 // working files here, so changes can be compared to a fresh copy of the same base.
-export async function checkout(root: string, dest: string, copying?:(count:number)=>void): Promise<void> {
+export async function checkout(root: string, dest: string, copying?:(count:number)=>void) {
   if (process.platform === 'win32' && [root, dest].some((p) => path.resolve(p).startsWith('\\\\')))
     throw Error('隔离工作区仅支持本机路径')
   const source = fs.realpathSync.native(root)
@@ -365,13 +373,14 @@ export async function checkout(root: string, dest: string, copying?:(count:numbe
   const target = destination(source, dest)
   outside(fs.realpathSync.native(common), target)
   outside(fs.realpathSync.native(gitDir), target)
-  const names = files(source)
+  const { names, links } = files(source)
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
   fs.mkdirSync(target, { mode: 0o700 })
   git(target, 'init', '--quiet', '--template=', '--initial-branch=swarm', '--object-format=' + format)
   // The same path can cross MAX_PATH in candidate-1 but not worker-0.
   // Keep all Git readers consistent, including snapshot and repair scans.
   if (process.platform === 'win32') git(target, 'config', '--local', 'core.longpaths', 'true')
+  if (links) git(target, 'config', '--local', 'core.symlinks', 'false')
   copying?.(names.size)
   // Explicit file transport creates an independent pack. No shared objects,
   // remote, branch registration, checkout filters, or ref updates in the parent.
@@ -414,7 +423,9 @@ export async function checkout(root: string, dest: string, copying?:(count:numbe
         fs.mkdirSync(dir, { recursive: true })
         made.add(dir)
       }
-      await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+      const text = links?.content(name)
+      if (text) fs.writeFileSync(to, text, { flag: 'wx' })
+      else await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
     }
   }
   const tasks = [fetch, ...Array.from({length:Math.min(names.size,4)},copy)]
@@ -426,4 +437,7 @@ export async function checkout(root: string, dest: string, copying?:(count:numbe
     throw error
   }
   git(target, 'reset', '--mixed', '--no-refresh', head)
+  links?.check(source, true)
+  links?.check(target, true)
+  return links
 }
