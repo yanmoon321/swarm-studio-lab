@@ -235,7 +235,8 @@ export function capabilities(g: Grants) {
     expect: z.record(string, z.unknown()),
     keys: z.array(string).optional(),
     pure: z.boolean().optional(),
-    ...(g.language === 'python' ? { raises: z.boolean().optional(),
+    raises: (g.language === 'python' ? z.boolean() : z.enum(['throw','reject'])).optional(),
+    ...(g.language === 'python' ? {
       floatArgs:z.array(string).min(1).optional(),
       tupleArgs:z.array(z.number().int().nonnegative()).min(1).optional() } : {}),
   })
