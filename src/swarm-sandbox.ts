@@ -421,7 +421,7 @@ async function resolveLaunch(
           command,
           remaining,
           signal,
-          image?.digest,
+          image?.tree ? 'tree:' + image.digest : image?.digest,
         ),
       }
     }
@@ -435,8 +435,8 @@ async function resolveLaunch(
   throw Error('缺少经验证的只读无网沙箱，已停止检查')
 }
 
-function linuxReady(windows: boolean) {
-  const key = windows ? 'wsl-bwrap' : 'linux-bwrap'
+function linuxReady(windows: boolean, tree = false) {
+  const key = tree ? 'wsl-tree-bwrap' : windows ? 'wsl-bwrap' : 'linux-bwrap'
   const saved = probes.get(key)
   if (saved) return saved
   const check = async () => {
@@ -448,6 +448,7 @@ function linuxReady(windows: boolean) {
       ['python3', '-I', '-B', '-S', '-c', 'print("isolated")'],
       15000,
       stop,
+      tree ? 'probe-tree' : '-',
     )
     const result = await collect({ child }, '', stop, 128, performance.now())
     return !result.code && !result.trimmed && result.stdout.trim() === 'isolated'
@@ -596,6 +597,8 @@ export async function sandboxChecks(
   // dialogue or the stdin of an arbitrary project command.
   const choices = candidates(process.platform)
   let image: Snapshot | undefined
+  const pair = commands.length === 2 && commands.includes('vitest run') &&
+    commands.some((c) => /^(?:npx )?tsc --noEmit$/.test(c))
   if (
     process.platform === 'win32' &&
     dependencies &&
@@ -606,7 +609,10 @@ export async function sandboxChecks(
     (await linuxReady(true))
   ) {
     dependencies.check(root)
-    image = await dependencySnapshot({ dir: dependencies.dir, deadline, pack: true }, signal)
+    image = await dependencySnapshot({ dir: dependencies.dir, deadline, pack: true, allowTree: pair }, signal)
+    // Probe nested namespaces with system files only. Once a real command
+    // starts, failures never trigger a retry on a different mount.
+    if (image?.tree && !(await linuxReady(true, true))) image = undefined
   }
   async function run(command: string) {
     const argv = checkerCommand(command,dependencies)
@@ -631,12 +637,7 @@ export async function sandboxChecks(
   const details = []
   // Only the known, isolated typecheck and test runners are independent.
   // Never reorder custom scripts. Wait for both children even on rejection.
-  if (
-    dependencies &&
-    commands.length === 2 &&
-    commands.includes('vitest run') &&
-    commands.some((c) => /^(?:npx )?tsc --noEmit$/.test(c))
-  ) {
+  if (dependencies && pair) {
     for (const row of await Promise.allSettled(commands.map(run))) {
       if (row.status === 'rejected') throw row.reason
       details.push(row.value)
@@ -645,7 +646,7 @@ export async function sandboxChecks(
     for (const command of commands) details.push(await run(command))
   }
   if (image && dependencies) {
-    const now = await dependencySnapshot({ dir: dependencies.dir, deadline, pack: false }, signal)
+    const now = await dependencySnapshot({ dir: dependencies.dir, deadline, pack: false, allowTree: pair }, signal)
     if (now?.digest !== image.digest) throw Error('依赖内容已变化，无法接受本轮检查')
     dependencies.check(root)
     signal.throwIfAborted()

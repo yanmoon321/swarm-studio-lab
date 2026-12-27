@@ -8,8 +8,8 @@ import { Worker, workerData, isMainThread, parentPort } from 'node:worker_thread
 
 const maxBytes = 64 * 1024 * 1024
 type Entry = [string, null | number | string]
-type Plan = { dir: string; deadline: number; pack: boolean }
-export type Snapshot = { digest: string; data?: Uint8Array }
+type Plan = { dir: string; deadline: number; pack: boolean; allowTree?: boolean }
+export type Snapshot = { digest: string; data?: Uint8Array; tree?: boolean }
 
 class Unsupported extends Error {}
 function verify(ok: boolean) {
@@ -26,7 +26,11 @@ function same(a: fs.BigIntStats, b: fs.BigIntStats) {
   )
 }
 
-function capture({ dir, deadline, pack }: Plan): Snapshot {
+function capture({ dir, deadline, pack, allowTree }: Plan): Snapshot {
+  // Keep the cheaper early exit for individual commands. A paired check can
+  // amortize a larger image across two separate, read-only guest filesystems.
+  const maxEntries = allowTree ? 12288 : 3072
+  const maxFiles = allowTree ? 8192 : 864
   const header: Entry[] = []
   const blocks: Buffer[] = []
   let bytes = 0,
@@ -37,11 +41,11 @@ function capture({ dir, deadline, pack }: Plan): Snapshot {
     const parent = fs.lstatSync(from, { bigint: true })
     verify(parent.isDirectory() && fs.realpathSync.native(from) === from)
     const children = fs.readdirSync(from).sort()
-    if (children.length + header.length > 3072) throw new Unsupported()
+    if (children.length + header.length > maxEntries) throw new Unsupported()
     for (const part of children) {
       if (Date.now() >= deadline) throw Error('沙箱检查超时')
       const name = relative ? relative + '/' + part : part
-      if (header.length >= 3072 || !part || /[:\\/\x00-\x1f\ufffd]|[. ]$/.test(part) || name.length > 1024)
+      if (header.length >= maxEntries || !part || /[:\\/\x00-\x1f\ufffd]|[. ]$/.test(part) || name.length > 1024)
         throw new Unsupported()
       const file = path.join(dir, name)
       const before = fs.lstatSync(file, { bigint: true })
@@ -61,7 +65,7 @@ function capture({ dir, deadline, pack }: Plan): Snapshot {
           throw new Unsupported()
         header.push([name, text])
       } else {
-        if (!before.isFile() || blocks.length >= 864 || (bytes += Number(before.size)) > maxBytes)
+        if (!before.isFile() || blocks.length >= maxFiles || (bytes += Number(before.size)) > maxBytes)
           throw new Unsupported()
         verify(fs.realpathSync.native(file) === file)
         const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
@@ -92,13 +96,17 @@ function capture({ dir, deadline, pack }: Plan): Snapshot {
   }
   visit('', 0)
   const index = Buffer.from(JSON.stringify(header) + '\n')
-  if (index.length > 512 * 1024) throw new Unsupported()
+  if (index.length > (allowTree ? 2 * 1024 * 1024 : 512 * 1024)) throw new Unsupported()
   const hash = createHash('sha256').update(index)
   for (const b of blocks) hash.update(b)
   const digest = hash.digest('hex')
   if (!pack) return { digest }
   const data = deflateRawSync(Buffer.concat([index, ...blocks]), { level: 1 })
-  return { digest, data }
+  // The small launcher spends one fd and five arguments per file. Count
+  // directory and symlink arguments too, with space for the fixed flags.
+  const tree = allowTree && (blocks.length > 864 || index.length > 512 * 1024 ||
+    header.reduce((n, [,v]) => n + (v === null ? 2 : typeof v === 'string' ? 3 : 5), 0) > 8800)
+  return { digest, data, ...(tree ? {tree} : {}) }
 }
 
 if (!isMainThread && workerData?.op === 'read-dependency-snapshot') {
