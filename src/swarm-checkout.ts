@@ -136,7 +136,7 @@ function mappedView(cwd: string, document: string | null, hints: string, merged:
   if (prior && (merged || !scope?.length || !prior.check(cwd,status))) return
   const withheld = new Set(prior ? status.map(s=>s.slice(3)).filter(n=>!scope!.includes(n)) : [])
   for (const entry of index) {
-    const name = entry.match(/^H (?:100644|100755|120000) [0-9a-f]+ 0\t(.+)$/)?.[1]
+    const name = entry.match(/^H (?:100644|100755|120000|160000) [0-9a-f]+ 0\t(.+)$/)?.[1]
     if (!name || tracked.has(name.toLowerCase())) return
     tracked.add(name.toLowerCase())
     if (links?.has(name) || withheld.has(name)) continue
@@ -339,7 +339,7 @@ function files(root: string) {
     }
     if (!/^[0-7]{6} [a-f0-9]+ [0-3]\t/.test(entry)) throw Error('无法识别 Git 索引记录')
     const name = entry.slice(entry.indexOf('\t') + 1)
-    if (entry.startsWith('160000 ')) throw Error('隔离工作区不支持子模块 ' + name)
+    if (entry.startsWith('160000 ') && !links?.placeholder(name)) throw Error('隔离工作区不支持子模块 ' + name)
     names.add(name)
   }
   return { names, links }
@@ -380,7 +380,7 @@ export async function checkout(root: string, dest: string, copying?:(count:numbe
   // The same path can cross MAX_PATH in candidate-1 but not worker-0.
   // Keep all Git readers consistent, including snapshot and repair scans.
   if (process.platform === 'win32') git(target, 'config', '--local', 'core.longpaths', 'true')
-  if (links) git(target, 'config', '--local', 'core.symlinks', 'false')
+  if (links?.hasTextLinks) git(target, 'config', '--local', 'core.symlinks', 'false')
   copying?.(names.size)
   // Explicit file transport creates an independent pack. No shared objects,
   // remote, branch registration, checkout filters, or ref updates in the parent.
@@ -412,8 +412,13 @@ export async function checkout(root: string, dest: string, copying?:(count:numbe
         throw Error('隔离工作区不支持路径 ' + name)
       const from = file(source, name)
       const stat = fs.lstatSync(from, { throwIfNoEntry: false })
-      if (!stat || stat.isDirectory()) continue
-      if (!stat.isFile()) throw Error('隔离工作区仅支持普通文件 ' + name)
+      const placeholder = links?.placeholder(name)
+      if (placeholder) {
+        if (!stat?.isDirectory()) throw Error('子模块占位目录已变化')
+      } else {
+        if (!stat || stat.isDirectory()) continue
+        if (!stat.isFile()) throw Error('隔离工作区仅支持普通文件 ' + name)
+      }
       const key = name.toLowerCase()
       if (seen.has(key)) throw Error('隔离工作区路径大小写冲突 ' + name)
       seen.add(key)
@@ -424,7 +429,8 @@ export async function checkout(root: string, dest: string, copying?:(count:numbe
         made.add(dir)
       }
       const text = links?.content(name)
-      if (text) fs.writeFileSync(to, text, { flag: 'wx' })
+      if (placeholder) fs.mkdirSync(to, { mode: 0o700 })
+      else if (text) fs.writeFileSync(to, text, { flag: 'wx' })
       else await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
     }
   }

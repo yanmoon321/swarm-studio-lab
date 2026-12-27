@@ -264,6 +264,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     const changes = submitted ? delta(accepted, merged) : undefined
     // All candidate writes have finished. Both trees must still pass their
     // complete, independent checks before publishing even the manifest.
+    links?.checkPlaceholders(dest)
     const [,observed] = await together(checkOriginal(),captureWorker({ ...r, root:dest }))
     checkRoot()
     links?.check(dest)
@@ -291,6 +292,7 @@ export async function isolate(r: Repo, batch: string, writers: Map<string, Job>,
     const publication = publicationDigest()
     if (root !== candidate || submitted !== observed) throw Error('验收范围与当前候选不符')
     const tree = treeId(root)
+    links?.checkPlaceholders(root)
     const after = await inspect(root, head)
     links?.check(root, true)
     const names = delta(baseline, after).sort()
@@ -373,10 +375,10 @@ export function retained(r: Repo, previous: string, expectedTurn?: number) {
     throw Error('保留的候选版本与原验收轮次不符')
   const root = file(state, 'private/candidate-' + turn)
   if (!fs.existsSync(root)) return
-  if ((tree !== undefined && tree !== treeId(root)) ||
-      git(root, 'rev-parse', 'HEAD') !== head || snapshot({ ...r, root }) !== submitted)
+  if ((tree !== undefined && tree !== treeId(root)) || git(root, 'rev-parse', 'HEAD') !== head)
     throw Error('保留的验收版本已变化')
   checkRetainedLinks(root, linkIndex)
+  if (snapshot({ ...r, root }) !== submitted) throw Error('保留的验收版本已变化')
   return root
 }
 
