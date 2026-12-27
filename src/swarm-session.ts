@@ -13,7 +13,7 @@ export function writerSessions(run: string, enabled: boolean, enableAgy = false)
   const slots = new Map<string, Slot>()
   const owners = new Map<string, string>()
 
-  // Call after the task and policy checks in development.prompt, with the
+  // Call after the task and policy checks in development.startTask, with the
   // freshly generated launch arguments, before appending the stdin marker.
   function open(name: string, job: Job | undefined, root: string, route: Route, exe: string, argv: string[]) {
     const previous = slots.get(name)

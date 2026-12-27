@@ -30,7 +30,7 @@ fn run_with_work_bytes(
     script: Vec<Value>,
     bytes: usize,
 ) -> (Result<()>, Vec<Value>) {
-    cohort(prepare, budget, script, bytes, false)
+    cohort(prepare, budget, script, bytes, false, false)
 }
 
 fn cohort(
@@ -39,6 +39,7 @@ fn cohort(
     script: Vec<Value>,
     bytes: usize,
     solo: bool,
+    task_v1: bool,
 ) -> (Result<()>, Vec<Value>) {
     let dir = JournalDir(std::env::temp_dir().join(Uuid::new_v4().to_string()));
     fs::create_dir(&dir.0).unwrap();
@@ -104,6 +105,7 @@ fn cohort(
         planning_writes: false,
         board_cursor: true,
         executor_prompts: false,
+        task_v1,
         publish_guard: false,
         role_context: Vec::new(),
         compact_agy_writers: false,
@@ -343,39 +345,52 @@ fn journal(frames: &[Value]) -> Vec<Entry> {
 
 #[test]
 fn one_writer_can_pause_add_a_reader_and_resume_during_prepared_review() {
-    let (result, frames) = cohort(
-        true,
-        5,
-        vec![
-            json!({"action":Action::Pause, "target":"a"}),
-            json!({"action":Action::Add, "target":"reader"}),
-            done(3),
-            json!({"action":Action::Send, "target":"a"}),
-            done(1),
-            json!({"action":Action::Resume, "target":"a"}),
-            done(4),
-            received(2),
-            done(2),
-            json!({"sealed":true, "status":"done"}),
-        ],
-        0,
-        true,
-    );
-    result.unwrap();
-    let calls: Vec<_> = frames.iter().filter(|f| f["type"] == "call").collect();
-    let names: Vec<_> = calls.iter().map(|c| c["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["coordinator", "a", "verifier", "reader", "a"]);
-    assert_eq!(calls[2]["earlyReview"], true);
-    assert_eq!(calls[3]["extra"], true);
-    assert!(calls[3]["prompt"].as_str().unwrap().contains("禁止修改"));
-    let ready = frames
-        .iter()
-        .position(|f| f["type"] == "reviewReady")
-        .unwrap();
-    assert!(frames[..ready]
-        .iter()
-        .any(|f| f["row"]["name"] == "reader" && f["row"]["type"] == "idle"));
-    assert_eq!(frames.last().unwrap()["row"]["turns"], 5);
+    for task_v1 in [true, false] {
+        let (result, frames) = cohort(
+            true,
+            5,
+            vec![
+                json!({"action":Action::Pause, "target":"a"}),
+                json!({"action":Action::Add, "target":"reader"}),
+                done(3),
+                json!({"action":Action::Send, "target":"a"}),
+                done(1),
+                json!({"action":Action::Resume, "target":"a"}),
+                done(4),
+                received(2),
+                done(2),
+                json!({"sealed":true, "status":"done"}),
+            ],
+            0,
+            true,
+            task_v1,
+        );
+        result.unwrap();
+        let calls: Vec<_> = frames.iter().filter(|f| f["type"] == "call").collect();
+        let names: Vec<_> = calls.iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["coordinator", "a", "verifier", "reader", "a"]);
+        assert_eq!(calls[2]["earlyReview"], true);
+        assert_eq!(calls[3]["extra"], true);
+        if task_v1 {
+            let kinds = ["develop", "author", "review", "reader", "author"];
+            for (call, kind) in calls.iter().zip(kinds) {
+                assert_eq!(call["task"], json!({"version": 1, "kind": kind}));
+                assert!(call.get("prompt").is_none());
+                assert!(call["boardSize"].as_u64().unwrap() > 0);
+            }
+        } else {
+            assert!(calls[3]["prompt"].as_str().unwrap().contains("禁止修改"));
+            assert!(calls.iter().all(|c| c.get("task").is_none()));
+        }
+        let ready = frames
+            .iter()
+            .position(|f| f["type"] == "reviewReady")
+            .unwrap();
+        assert!(frames[..ready]
+            .iter()
+            .any(|f| f["row"]["name"] == "reader" && f["row"]["type"] == "idle"));
+        assert_eq!(frames.last().unwrap()["row"]["turns"], 5);
+    }
 }
 
 #[test]

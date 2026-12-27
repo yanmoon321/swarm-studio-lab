@@ -6,7 +6,7 @@ import { executable, firstDetected, parameters, validName } from './providers.js
 import { rolePolicy } from './roles.js'
 import type { Config } from './schema.js'
 import type { Repo } from './workspace.js'
-import { intents } from './swarm-mail.js'
+import { intents } from './swarm-tools.js'
 import { safeMessage } from './swarm-work.js'
 
 export type Route = { provider: string; model?: string; effort?: string }
@@ -83,7 +83,8 @@ export type Call = {
   type: 'call'
   id: number
   name: string
-  prompt: string
+  task?: unknown
+  prompt?: string // v2 daemons predating task_v1
   boardSize?: number
   earlyReview?: boolean
   provider?: string

@@ -36,7 +36,7 @@ export function teamPolicy(r: Repo, requested: string | undefined, configured: W
   if (fixed && scope.length && fixed > scope.length) throw Error('作者人数超过授权路径数')
   const prompt = [
     fixed ? '主会话指定恰好 ' + fixed + ' 名开发作者。严格遵守人数，每人至少一个不重叠的文件。' :
-      mode === 'auto' && !peers ? '主会话允许 1 至 6 名开发作者。先估计实现规模和耦合度。短任务或紧耦合任务集中给一人，预计至少 ' + parallelLines + ' 行、最大模块不超过一半且能独立验证时，可为缩短交付时间并行安排最多四人。费用优先时集中给一人。用户指定人数或协作要求优先。' : '',
+      mode === 'auto' && !peers ? '作者人数由本次分工决定。高耦合模块由同一作者负责，独立模块可并行。用户指定人数或协作要求优先。' : '',
     peers && mode !== 'open' ? '任务含明确同伴协作要求，至少分给两人。' : '',
     scope.length ? '调用方已限定全部可写文件。逐一分配，不得增减。授权清单 ' + JSON.stringify(scope) : '',
   ].filter(Boolean).join('\n')

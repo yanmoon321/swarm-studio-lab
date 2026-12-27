@@ -36,7 +36,7 @@ export function assignments(r: Repo, batch: string, goal: string, team: Member[]
     const ref = 'swarm:' + batch + '/' + name + '.md'
     const body = [
       '共同目标 ' + JSON.stringify(goal),
-      '拆分：@' + name + ' ' + JSON.stringify(task),
+      '拆分：@' + name + ' 负责下列路径，具体分工见 A1。',
       ...files.map((p) => '负责路径：' + p),
       'A1: ' + JSON.stringify(task),
     ].join('\n')
@@ -185,20 +185,16 @@ export function development(
       provider: job.provider,
     }))
   }
-  function prompt(j: Job) {
+  function startTask(j: Job) {
     checkDispatch(j)
     j.attempts++
     put(r, j)
     const inline = generated && j.task.startsWith('swarm:')
-    const instruction = workerPrompt(r, c, j, inline ? 'board' : 'swarm')
-    if (inline) return instruction
-    return (
-      instruction +
-      (j.provider !== 'codex' ? '\n' + text(taskFile(r, j.task)) : '') +
-      '\n本轮按 Swarm 结构化回执返回。任务书可能同时分给其他人，严格限定本人范围 ' +
-      JSON.stringify(j.owns?.length ? j.owns : '按任务书') +
-      '。只在 message 中报告本人结果，缺少同伴工作可先点名。'
-    )
+    return {
+      policy: workerPrompt(r, c, j, inline ? 'board' : 'swarm'),
+      document: !inline && j.provider !== 'codex' ? text(taskFile(r, j.task)) : undefined,
+      sharedScope: inline ? undefined : j.owns?.length ? j.owns : '按任务书',
+    }
   }
 
   function verifying() {
@@ -309,7 +305,7 @@ export function development(
     members,
     writers,
     reserve,
-    prompt,
+    startTask,
     finish,
     verifying,
     cancelled: () => [...writers.values()].some((j) => fs.existsSync(cancelFile(r, j.id))),

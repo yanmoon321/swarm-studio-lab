@@ -3,6 +3,8 @@ import {response,reviewPage,type Resource,type Capability} from './swarm-exchang
 import type {Exchange} from './swarm-observations.js'
 import {reviewSections,ReviewFailure} from './swarm-review-window.js'
 import {plusUsage,type Usage} from './swarm-usage.js'
+import { changesInput, changesTool } from './swarm-tools.js'
+import { withReviewReceipt } from './swarm-task.js'
 
 // This is also the existing per-invocation host byte ceiling. App-server
 // otherwise clips long tool output *after* the dynamicToolCall echo.
@@ -74,13 +76,9 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
     return text
   }}))
   tools.push({
-    name:'read_changes',
-    description:'After independent checks, read all outstanding post-merge [file,source] pairs or a section report. '+
-      'Join first and last, or in Raw source remove only the <<<reviewReceipt:CODE>>> marker. Return reviewReceipt in the final answer.',
-    inputSchema:{type:'object',properties:{},additionalProperties:false},
+    ...changesTool('codex'),
     async invoke(input,signal){
-      if (reading || details || !input || typeof input!=='object' || Array.isArray(input) ||
-          Object.keys(input).length) throw invalid()
+      if (reading || details || !changesInput.safeParse(input).success) throw invalid()
       const files=task.batchReview!()
       if (!files.length || files.length>12 || new Set(files).size!==files.length) throw invalid()
       // Codex publishes usage after a tool returns. Never speculate from
@@ -151,13 +149,9 @@ export function codexReview(task:Resource, run:(section:Resource)=>Promise<strin
       } finally {reading=false}
     }
   })
-  const schema=task.schema as {properties:object;required:string[]}
   const main:Resource={
     ...task,tools,
-    prompt:task.prompt+'\n验收合并清单要求补读时，完成独立实测后单独调用 read_changes({})。返回数组或分段报告时原样拼接 first 与 last。Raw source 格式首行是文件名，余下为原文，只移除中间的 <<<reviewReceipt:编号>>>。'+
-      '逐项核对全文或分段发现及跨文件依赖。终答 reviewReceipt 原样填写工具返回的同名编号，未调用时填空字符串。未解决项必须退回或阻塞。',
-    schema:{...schema,properties:{...schema.properties,reviewReceipt:{type:'string'}},
-      required:[...schema.required,'reviewReceipt']},
+    schema:withReviewReceipt(task.schema),
     sample(s) {
       if (!s.window || !s.usage || !s.total) throw budget()
       window=window?Math.min(window,s.window.size):s.window.size

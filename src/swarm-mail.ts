@@ -3,12 +3,20 @@ import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
-import { z } from 'zod'
+import { assertTool, boardTools, candidateTool, postTool, readTool } from './swarm-tools.js'
 import { workerId } from './actor.js'
 import { proofChannel, type ProofReceiver } from './swarm-channel.js'
 import { safeMessage } from './swarm-work.js'
 
-export const intents = ['info', 'question', 'handoff', 'reply', 'request', 'return', 'review'] as const
+// Only declarations belonging to this per-turn URL get pre-approved.
+function channelArgs(url: string, tools: readonly { name: string }[], timeout?: number) {
+  return [
+    '-c', 'mcp_servers.aw_swarm.url="' + url + '"',
+    '-c', 'mcp_servers.aw_swarm.required=true',
+    ...(timeout === undefined ? [] : ['-c', 'mcp_servers.aw_swarm.tool_timeout_sec=' + timeout]),
+    ...tools.flatMap(t => ['-c', 'mcp_servers.aw_swarm.tools.' + t.name + '.approval_mode="approve"']),
+  ]
+}
 
 // Shell-capable CLIs can use the same turn-scoped MCP endpoint without
 // registering a server in user settings or putting its key in a prompt.
@@ -57,7 +65,7 @@ export async function memberMail(action: string, args: string[]): Promise<void> 
       id: 1,
       method: 'tools/call',
       params: {
-        name: assertion ? 'swarm_assert' : post ? 'swarm_post' : 'swarm_read',
+        name: assertion ? assertTool.name : post ? postTool.name : readTool.name,
         arguments: assertion ? { json:args[0].startsWith('uri:') ? decodeURIComponent(args[0].slice(4)) : args[0] } : post
           ? {
               to: args[0] ? args[0].split(',') : [],
@@ -95,7 +103,7 @@ export async function mailbox<T extends Post>(
 ) {
   const turns = new Map<
     string,
-    { id: number; name: string; remaining: number; seen: number; inbox?: Inbox<T>; reminded?: boolean;
+    { id: number; name: string; remaining: number; seen: number; inbox?: Inbox<T>; tools: ReturnType<typeof boardTools>; reminded?: boolean;
       reading?: boolean; wake?: (post?: Post) => void; delivered: number; checkpoint?: () => void }
   >()
   const delivered = (p: Post, name: string) => p.to.includes(name) || p.to.includes('all')
@@ -127,20 +135,14 @@ export async function mailbox<T extends Post>(
     const result = (text: string) => ({ content: [{ type: 'text' as const, text }] })
     if (candidate) {
       const read = candidate.read, submit = candidate.submit
-      if (read) server.registerTool('swarm_candidate', {
-        description: '等候本轮合并，返回已核对的候选、增量消息和必验清单。',
-        inputSchema: {}, annotations: { readOnlyHint: true },
-      }, async (_args, { signal }) => {
+      if (read) server.registerTool(candidateTool.name, candidateTool, async (_args, { signal }) => {
         const disconnect = new AbortController()
         res.once('close', () => disconnect.abort())
         const packet = await read(AbortSignal.any([signal, disconnect.signal]))
         if (!candidates.has(key)) throw Error('本轮已结束')
         return result(packet)
       })
-      if (submit) server.registerTool('swarm_assert', {
-        description: '在合并候选的独立只读无网沙箱实测 JSON 反例。只传序列化的用例或用例数组。',
-        inputSchema: { json:z.string().min(1).max(32768) }, annotations: { readOnlyHint:true },
-      }, async ({json}, {signal}) => {
+      if (submit) server.registerTool(assertTool.name, assertTool, async ({ json }, {signal}) => {
         if (!candidates.has(key)) throw Error('本轮已结束')
         const disconnect = new AbortController()
         res.once('close', () => disconnect.abort())
@@ -151,19 +153,11 @@ export async function mailbox<T extends Post>(
         return result(text)
       })
     } else if (turn) {
-      server.registerTool(
-        'swarm_post',
-        {
-          description:
-            '立即向共享板发消息。to 填收件人，all 广播，空列表公布进度。默认 info 仅同步。需要行动时明确指定意图。replyTo 对应原消息 seq。',
-          inputSchema: {
-            to: z.array(z.string().max(33)).max(6),
-            message: z.string().trim().min(1).max(4000),
-            intent: z.enum(intents).optional(),
-            replyTo: z.number().int().positive().nullable().optional(),
-          },
-        },
+      const [post, read] = turn.tools
+      server.registerTool(post.name, post,
         ({ to, message, intent = 'info', replyTo }) => {
+          message = message.trim()
+          if (!message) throw Error('消息不能为空')
           if (!turns.has(key) || turn.remaining <= 0) throw Error('本轮已结束或消息已达上限')
           const names = [...new Set(to.map((n) => n.replace(/^@/, '')))]
           if (replyTo != null && !posts.some((p) => p.seq === replyTo))
@@ -180,18 +174,7 @@ export async function mailbox<T extends Post>(
           return result(pending ? receipt + '。相关修订 #' + pending + ' 未读，勿重发，用 swarm_read 核对。' : receipt)
         },
       )
-      server.registerTool(
-        'swarm_read',
-        {
-          description:
-            '默认取本轮提示或上次读取后的新消息。开工可用 waitForPeers 指定同伴名数组，收齐其定向或广播消息即返回，最多等 2.8 秒，勿轮询。full=true 查全板，waitForUser=true 等用户最多 30 秒，两者均不能与 waitForPeers 同用。' +
-            (turn.inbox ? '增量按 columns 列序，message 为 null 表示本人本轮原样发出的正文，full 可取原文。' : ''),
-          inputSchema: {
-            waitForUser: z.boolean().optional(),
-            full: z.boolean().optional(),
-            waitForPeers: z.array(z.string().min(1).max(33)).min(1).max(5).optional(),
-          },
-        },
+      server.registerTool(read.name, read,
         async ({ waitForUser, waitForPeers, full }, { signal }) => {
           const closed = () => !turns.has(key) || res.destroyed || signal.aborted
           if (closed()) throw Error('本轮已结束')
@@ -288,15 +271,10 @@ export async function mailbox<T extends Post>(
       const key = '/candidate/' + randomUUID()
       const channel = {read,submit,outstanding:0}
       candidates.set(key, channel)
+      const url = 'http://' + address + key
+      const tools = [...(read ? [candidateTool] : []), ...(submit ? [assertTool] : [])]
       return {
-        url: 'http://' + address + key,
-        args: [
-          '-c', 'mcp_servers.aw_swarm.url="http://' + address + key + '"',
-          '-c', 'mcp_servers.aw_swarm.required=true',
-          '-c', 'mcp_servers.aw_swarm.tool_timeout_sec=' + timeout,
-          ...(read ? ['-c', 'mcp_servers.aw_swarm.tools.swarm_candidate.approval_mode="approve"'] : []),
-          ...(submit ? ['-c', 'mcp_servers.aw_swarm.tools.swarm_assert.approval_mode="approve"'] : []),
-        ],
+        url, tools, args: channelArgs(url, tools, timeout),
         assertDelivered() {
           if (channel.outstanding) throw Error('独立断言请求未完整返回')
         },
@@ -323,24 +301,13 @@ export async function mailbox<T extends Post>(
     open(id: number, name: string, inbox?: Inbox<T>, checkpoint?: () => void, initial = posts.length) {
       if (!Number.isSafeInteger(initial) || initial < 0 || initial > posts.length) throw Error('已交付消息前缀无效')
       const key = '/' + randomUUID()
-      const turn = { id, name, remaining: 16, seen: initial, inbox, delivered: 0, checkpoint }
+      const tools = boardTools(!!inbox)
+      const turn = { id, name, remaining: 16, seen: initial, inbox, tools, delivered: 0, checkpoint }
       turns.set(key, turn)
+      const url = 'http://' + address + key
       return {
         get deliveredReads() { return turn.delivered },
-        url: 'http://' + address + key,
-        args: [
-          '-c',
-          'mcp_servers.aw_swarm.url="http://' + address + key + '"',
-          '-c',
-          'mcp_servers.aw_swarm.required=true',
-          // Preserve the executor's normal tool visibility and shared prefix.
-          // Discover and invoke the board inside the same Code Mode batch.
-          // Only these two local, per-turn board tools run without a human prompt.
-          '-c',
-          'mcp_servers.aw_swarm.tools.swarm_read.approval_mode="approve"',
-          '-c',
-          'mcp_servers.aw_swarm.tools.swarm_post.approval_mode="approve"',
-        ],
+        url, tools, args: channelArgs(url, tools),
         close() {
           turns.get(key)?.wake?.()
           turns.delete(key)

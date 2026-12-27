@@ -49,39 +49,14 @@ function details(rows: readonly Row[], name: string) {
 export function cooperation(goal: string, rules: readonly string[], source = '') {
   const { proposal, feedback, finalRead, reread, early } = requirements([goal, source, ...rules].join('\n'))
   const instruction = [
-    proposal && (early ? '动手前先' : '') + '用 swarm_post 向直接协作方提出具体约定或问题。',
-    feedback && '读取同伴消息后，用 info 点名原发件人，replyTo 填原序号，说明采纳或修改的具体约定；只发初始提案或问候不算反馈。',
-    finalRead && '交付前' + (reread ? '再次' : '') + '调用 swarm_read 核对已有约定，不轮询。',
+    proposal && (early ? '动手前' : '') + '用 swarm_post 向直接协作方发具体提案或问题。',
+    feedback && '读到同伴消息后须定向实质反馈，info 回复原作者，replyTo 填原序号。初始提案或问候不算反馈。',
+    finalRead && '交付前' + (reread ? '再次' : '') + '调用 swarm_read 核对消息，末次写入后须有已读记录。',
   ].filter(Boolean).join('')
-  const alignment = proposal && feedback && early
-    ? '消费方先提语义或问题。输出方首提写完整签名、实参形态、返回、状态读写和边界样例。交叉提案以实现方首个完整签名为准，冲突读增量协商，共同决定优先。修订由提供方写“替代#序号”加差异同步各使用方，replyTo 指被回复消息。沉默不等于同意。'
-    : ''
-  const handoff = '只声明自己产出的签名、数据形态、状态读写和边界例。透传上游结构只引用来源，不另命名或复制字段表。' +
-    '消费方先提语义需求，反馈引原序号加具体用法或差异。提供方修订以“替代#原序号：差异”开头同步各使用方，replyTo 仍指回复对象。' +
-    '增量 revisions 为[原帖,修订]序号对，保留未改项，分歧协商，共同决定优先，沉默不算同意。'
-  // A single tool batch can still contain distinct messages. Explicit awaits
-  // keep the order visible to the daemon even with the opening files attached.
-  function firstBatch(attached: boolean, localTools = false, delta = false) {
-    return alignment ? [
-      delta ? handoff : alignment,
-      'functions.exec 每段 const swarm_post=tools.mcp__aw_swarm__swarm_post,swarm_read=tools.mcp__aw_swarm__swarm_read。',
-      (localTools
-        ? '首段如需查 ALL_TOOLS 当场匹配名称使用。定义留在工具侧，勿 text(ALL_TOOLS...) 回显目录或定义；歧义或错误才打印相关项。'
-        : '首段如需查 ALL_TOOLS 当场查用。') +
-        '先 await swarm_post({to:协作方数组,message:具体提案或问题})，' +
-        (attached ? '紧接着同段 await ' : '再 Promise.allSettled 并查本人文件、接口与 ') +
-        'swarm_read({waitForPeers:协作方数组})。逐项查错并输出消息，截断查 full=true。',
-      '次段先 await 给原作者 info 反馈采纳或修改点（replyTo 填原序号），再改确定部分。依赖多方或有分歧可在该段末尾 await swarm_read({})，核实接口变化再自测。',
-      finalRead ? '最后一次写入成功后同段并行自测、查差异、交付前' + (reread ? '再次' : '') +
-        '调用 swarm_read({})。核对新消息，改后复测重读。' : '',
-    ].join('') : ''
-  }
   return {
-    instruction: instruction + alignment,
-    deltaInstruction: instruction + handoff,
+    instruction,
     finalRead,
-    batch: firstBatch(false),
-    firstBatch,
+    peerProposal: proposal && feedback && early,
     missing(rows: readonly Row[], name: string, changedAfterRead = false, reviewing = false) {
       const state = instruction && details(rows, name)
       if (!state) return []
@@ -104,8 +79,7 @@ export function cooperation(goal: string, rules: readonly string[], source = '')
       if (!state) return
       const peer = state.incoming.findLast(p => p.seq <= through)
       if (feedback && !state.responded && peer)
-        return '核对 #' + peer.seq + ' 等提案，用 info 回复原作者，附 replyTo 和实际采用的约定，已处理勿重复。' +
-          (early ? '若字段仅命名不同，双方均沿用输出方的首提名称，避免互相换名。已有共同决定优先。' : '')
+        return '核对 #' + peer.seq + ' 等提案，用 info 回复原作者，附 replyTo 和具体反馈，已处理勿重复。'
       return finalRead ? '' : undefined
     },
   }

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { generatedGuide } from './managed-instructions.js'
 import { file, save } from './workspace.js'
-import { intents } from './swarm-mail.js'
+import { assertTool, boardTools, candidateTool, toolSchema } from './swarm-tools.js'
 import { sandboxRun } from './swarm-sandbox.js'
 import { RegisteredChecksError, variants } from './swarm-variants.js'
 import { caseBuilder } from './swarm-case-builder.js'
@@ -28,6 +28,7 @@ type Grants = {
   newFile?: string
   work: (row: Work) => void
   mailbox?: string
+  inbox?: boolean
   candidate?: string
   early?: boolean
   assert?: boolean
@@ -57,7 +58,6 @@ type Grants = {
   language: 'node' | 'python'
 }
 const string = z.string()
-const names = z.array(string.max(33))
 
 // Only identify an omitted array wrapper. The probe must match the exact
 // current schema, is never dispatched, and cannot grant access to its path.
@@ -83,8 +83,7 @@ function capability<T extends z.ZodObject>(
   schema: T,
   run: (input: z.infer<T>, signal: AbortSignal) => Promise<string>,
 ): Capability {
-  const inputSchema = z.toJSONSchema(schema, { target: 'draft-7' })
-  delete inputSchema.$schema
+  const inputSchema = toolSchema(schema)
   return {
     name,
     description,
@@ -232,31 +231,10 @@ export function capabilities(g: Grants) {
   const { root, work } = g
   const tools: Capability[] = []
   if (g.mailbox) {
-    tools.push(
-      capability(
-        'swarm_post',
-        'Send a message to team members. Use an empty list for progress, all to broadcast.',
-        z.strictObject({
-          to: names.max(6),
-          message: string.min(1).max(4000),
-          intent: z.enum(intents).optional(),
-          replyTo: z.number().int().positive().nullable().optional(),
-        }),
-        (args, signal) => channel(g.mailbox!, 'swarm_post', args, signal),
-      ),
-    )
-    tools.push(
-      capability(
-        'swarm_read',
-        'Read new messages. full for the entire board. Wait once for specific peers (2.8s) or user (30s).',
-        z.strictObject({
-          full: z.boolean().optional(),
-          waitForUser: z.boolean().optional(),
-          waitForPeers: names.min(1).max(5).optional(),
-        }),
-        (args, signal) => channel(g.mailbox!, 'swarm_read', args, signal),
-      ),
-    )
+    const url = g.mailbox
+    for (const { name, description, inputSchema } of boardTools(g.inbox))
+      tools.push(capability(name, description, inputSchema,
+        (args, signal) => channel(url, name, args, signal)))
   }
   const spec = z.strictObject({
     module: g.modules ? z.enum(g.modules) : string,
@@ -301,19 +279,19 @@ export function capabilities(g: Grants) {
           if (status.ready) work({kind:'run',detail:'已冻结独立反例 · '+status.count+' 例'})
           return result
         }))
-      tools.push(capability('swarm_candidate',
+      tools.push(capability(candidateTool.name,
         'After derive_cases returns ready:true, wait for the complete candidate. After review, run the frozen batch with swarm_assert({}).',
         z.strictObject({}),(_,signal)=>{
           if (pendingBatch !== undefined) throw Error('不可重复领取候选')
           pendingBatch=builder.sealed()
-          return channel(g.candidate!, 'swarm_candidate', {}, signal)
+          return channel(g.candidate!, candidateTool.name, {}, signal)
         }))
     } else {
       // No candidate channel is opened for an advisory. Reconfirmation
       // keeps the ordered batch and expectations, including intentional gaps.
       let retry: { original: z.infer<typeof batch>; gaps: Map<number, number> } | undefined
       let proposals=0
-      tools.push(capability('swarm_candidate',
+      tools.push(capability(candidateTool.name,
         'Submit independent cases before seeing the merge. Wait for the full candidate. After review call swarm_assert with empty arguments to execute this batch.',
         z.strictObject({ cases:batch }), async ({cases},signal) => {
           const json = JSON.stringify(cases)
@@ -340,23 +318,23 @@ export function capabilities(g: Grants) {
             }
           }
           pendingBatch = json
-          return channel(g.candidate!, 'swarm_candidate', {}, signal)
+          return channel(g.candidate!, candidateTool.name, {}, signal)
         }))
     }
   } else if (g.early && g.candidate)
     tools.push(
       capability(
-        'swarm_candidate',
-        'Wait for the verified merge, latest messages and L1 results.',
-        z.strictObject({}),
-        (args, signal) => channel(g.candidate!, 'swarm_candidate', args, signal),
+        candidateTool.name,
+        candidateTool.description,
+        candidateTool.inputSchema,
+        (args, signal) => channel(g.candidate!, candidateTool.name, args, signal),
       ),
     )
   if (g.assert && g.candidate) {
     let sequence = Promise.resolve()
     tools.push(
       capability(
-        'swarm_assert',
+        assertTool.name,
         g.prepareCases
           ? 'First call with {} to run your pending batch on the received candidate. Only then supply cases to run additional batches.'
           : 'Test an ordered batch of new independent cases against the merged modules, in a read-only offline sandbox.',
@@ -369,7 +347,7 @@ export function capabilities(g: Grants) {
           if (!json || (pendingBatch && cases) || (g.prepareCases && pendingBatch === undefined))
             throw Error('首次实测须执行原预备批次，后续调用须补充新样本')
           if (pendingBatch) pendingBatch = ''
-          const result = sequence.then(() => channel(g.candidate!, 'swarm_assert', {json}, signal))
+          const result = sequence.then(() => channel(g.candidate!, assertTool.name, {json}, signal))
           sequence = result.then(
             () => {},
             () => {},
@@ -504,7 +482,7 @@ export function capabilities(g: Grants) {
   const inline = g.draft ? {} : { script: source.optional(), reuse: z.boolean().optional() }
   const extra = g.prepareChecks ? {checks:variants.optional()} : {}
   const tip = g.prepareChecks
-    ? ' Optional checks extend public examples. args and expect map JSON Pointers to replacements ("" for root). Compares the full result. Omit checks to retain them. Otherwise keep all prior inputs in order.'
+    ? ' Optional checks extend public examples by one-based base index. args and expect map JSON Pointers to replacements ("" for root). Compares the full result. Omit checks to retain them. Otherwise keep all prior inputs in order.'
     : ''
   const change = z.strictObject({ file: string,
     ...(windows ? g.newFile ? {window:string.min(1).optional(),before:string.min(1).optional()} :
