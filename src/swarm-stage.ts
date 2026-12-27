@@ -2,7 +2,8 @@
 // blocking the host event loop or inheriting a source file's permissions.
 import fs from 'node:fs'
 import path from 'node:path'
-import { workerData } from 'node:worker_threads'
+import { availableParallelism } from 'node:os'
+import { Worker, workerData } from 'node:worker_threads'
 
 const refused = () => Error('不能安全投影 Windows 沙箱文件')
 function inside(base: string, file: string) {
@@ -12,18 +13,19 @@ function inside(base: string, file: string) {
 
 // All files are new objects with inherited permissions. Never copy their
 // security descriptors, ADS, hard link identities or absolute link targets.
-function projection(deadline: number, cancel: Int32Array) {
+type Pair = [string, string]
+type Budget = { deadline: number; cancel: Int32Array; volume: BigInt64Array<SharedArrayBuffer> }
+type Batch = Budget & { pairs: Pair[] }
+function writer({ deadline, cancel, volume }: Budget) {
   const buffer = Buffer.allocUnsafe(1024 * 1024)
-  let files = 0,
-    bytes = 0
-  function copy(src: string, dst: string) {
-    if (Atomics.load(cancel, 0) || Date.now() >= deadline || ++files > 200000) throw refused()
+  return (src: string, dst: string) => {
+    if (Atomics.load(cancel, 0) || Date.now() >= deadline) throw refused()
     const st = fs.lstatSync(src, { bigint: true })
     if (
       !st.isFile() ||
       st.size > 512n * 1024n * 1024n ||
       fs.realpathSync.native(src) !== src ||
-      (bytes += Number(st.size)) > 2 * 1024 * 1024 * 1024
+      Atomics.add(volume, 0, st.size) + st.size > 2n * 1024n * 1024n * 1024n
     )
       throw refused()
     const input = fs.openSync(src, 'r')
@@ -47,7 +49,52 @@ function projection(deadline: number, cancel: Int32Array) {
       fs.closeSync(input)
     }
   }
-  function tree(source: string, destination: string, type: 'project' | 'packages' | 'python') {
+}
+
+function projection(deadline: number, cancel: Int32Array) {
+  const budget = { deadline, cancel, volume: new BigInt64Array(new SharedArrayBuffer(8)) }
+  const copyFile = writer(budget)
+  let entries = 0
+  function count() {
+    if (++entries > 200000 || Atomics.load(cancel, 0) || Date.now() >= deadline) throw refused()
+  }
+  function copy(src: string, dst: string) {
+    count()
+    copyFile(src, dst)
+  }
+  // Only the owner enumerates entries, creates directories, counts files and
+  // installs internal dependency junctions. Helpers have no guest or IPC input.
+  async function flush(pairs: Pair[]) {
+    const width = Math.min(4, availableParallelism(), 1 + Math.floor(pairs.length / 256))
+    if (width === 1) {
+      for (const [src, dst] of pairs) copyFile(src, dst)
+      return
+    }
+    const jobs: Promise<void>[] = []
+    const stop = () => Atomics.store(cancel, 0, 1)
+    try {
+      const lanes = Array.from({ length: width }, () => [] as Pair[])
+      pairs.forEach((pair, i) => lanes[i % width].push(pair))
+      for (const part of lanes.slice(1)) {
+        const data: Batch = { ...budget, pairs: part }
+        const worker = new Worker(new URL(import.meta.url), { workerData: data, execArgv: [] })
+        jobs.push(new Promise<void>((resolve) => {
+          worker.once('error', stop)
+          worker.once('exit', (code) => {
+            if (code) stop()
+            resolve()
+          })
+        }))
+      }
+      for (const [src, dst] of lanes[0]) copyFile(src, dst)
+    } catch {
+      stop()
+    }
+    // Never let the parent clean its tree while a helper might be writing.
+    await Promise.all(jobs)
+    if (Atomics.load(cancel, 0) || Date.now() >= deadline) throw refused()
+  }
+  async function tree(source: string, destination: string, type: 'project' | 'packages' | 'python') {
     if (
       !fs.lstatSync(source).isDirectory() ||
       fs.realpathSync.native(source) !== source ||
@@ -55,15 +102,19 @@ function projection(deadline: number, cancel: Int32Array) {
     )
       throw refused()
     const links: { target: string; dest: string }[] = []
+    const pairs: Pair[] = []
+    let queued = 0
+    function schedule(src: string, dst: string) {
+      count()
+      // Keep small inputs serial and bound the queue by UTF-16 path length.
+      if (type === 'python' || entries <= 128 || queued + src.length + dst.length > 8 * 1024 * 1024)
+        return copyFile(src, dst)
+      pairs.push([src, dst])
+      queued += src.length + dst.length
+    }
     function visit(src: string, dst: string, depth: number) {
-      if (
-        depth > 96 ||
-        Atomics.load(cancel, 0) ||
-        Date.now() >= deadline ||
-        ++files > 200000 ||
-        fs.realpathSync.native(src) !== src
-      )
-        throw refused()
+      count()
+      if (depth > 96 || fs.realpathSync.native(src) !== src) throw refused()
       fs.mkdirSync(dst)
       for (const child of fs.readdirSync(src, { withFileTypes: true })) {
         const name = child.name
@@ -80,13 +131,14 @@ function projection(deadline: number, cancel: Int32Array) {
           if (type !== 'packages') throw refused()
           const target = fs.realpathSync.native(from)
           if (!inside(source, target)) throw refused()
-          if (fs.lstatSync(target).isFile()) copy(target, to)
+          if (fs.lstatSync(target).isFile()) schedule(target, to)
           else links.push({ target: path.join(destination, path.relative(source, target)), dest: to })
         } else if (child.isDirectory()) visit(from, to, depth + 1)
-        else if (type !== 'python' || /\.(?:py|dll|pyd|pem|txt|dat)$/i.test(name)) copy(from, to)
+        else if (type !== 'python' || /\.(?:py|dll|pyd|pem|txt|dat)$/i.test(name)) schedule(from, to)
       }
     }
     visit(source, destination, 0)
+    if (pairs.length) await flush(pairs)
     for (const { target, dest } of links) {
       if (
         !inside(destination, target) ||
@@ -110,7 +162,7 @@ type Plan = {
   deadline: number
   cancel: Int32Array
 }
-function stage({ dir, runtime, image, root, packages, node, deadline, cancel }: Plan) {
+async function stage({ dir, runtime, image, root, packages, node, deadline, cancel }: Plan) {
   const bin = path.join(dir, 'bin'),
     work = path.join(dir, 'work'),
     deps = path.join(dir, 'node_modules')
@@ -125,7 +177,7 @@ function stage({ dir, runtime, image, root, packages, node, deadline, cancel }: 
       copy(runtime, path.join(bin, 'node.exe'))
       return
     }
-    for (const folder of ['Lib', 'DLLs']) tree(path.join(host, folder), path.join(bin, folder), 'python')
+    for (const folder of ['Lib', 'DLLs']) await tree(path.join(host, folder), path.join(bin, folder), 'python')
     copy(runtime, path.join(bin, 'python.exe'))
     let library = ''
     for (const name of fs.readdirSync(host)) {
@@ -137,9 +189,18 @@ function stage({ dir, runtime, image, root, packages, node, deadline, cancel }: 
     fs.writeFileSync(path.join(bin, library + '._pth'), '.\nLib\nDLLs\n', { flag: 'wx' })
     return
   }
-  if (root) tree(root, work, 'project')
+  if (root) await tree(root, work, 'project')
   else fs.mkdirSync(work)
-  if (packages) tree(packages, deps, 'packages')
+  if (packages) await tree(packages, deps, 'packages')
 }
 
-stage(workerData)
+const input: Batch | Plan = workerData
+if ('pairs' in input) {
+  try {
+    const copyFile = writer(input)
+    for (const [src, dst] of input.pairs) copyFile(src, dst)
+  } catch {
+    Atomics.store(input.cancel, 0, 1)
+    throw refused()
+  }
+} else await stage(input)
