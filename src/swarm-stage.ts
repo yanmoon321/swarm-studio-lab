@@ -71,6 +71,23 @@ function writer({ deadline, cancel, volume }: Budget, compare = false) {
   }
 }
 
+type Workspace = { work: string; names: Map<string, string> }
+function localPackage(source: string, link: string, raw: string, physical: string, workspace: Workspace) {
+  const name = workspace.names.get(physical)
+  const project = path.dirname(source)
+  if (!name || path.basename(source) !== 'node_modules' ||
+      !inside(project, physical) || inside(source, physical)) throw refused()
+  const alias = path.relative(source, link).split(path.sep).join('/')
+  if (alias !== name && alias !== '.pnpm/node_modules/' + name) throw refused()
+  // Reject indirect aliases. A local pnpm link names a manifest, never a
+  // directory to copy from the host. Only the staged candidate can be used.
+  if (raw !== physical && raw !== path.relative(path.dirname(link), physical)) throw refused()
+  const dest = path.join(workspace.work, path.relative(project, physical))
+  if (!inside(workspace.work, dest) || !fs.lstatSync(path.join(dest, 'package.json')).isFile())
+    throw refused()
+  return dest
+}
+
 function projection(deadline: number, cancel: Int32Array) {
   const budget = { deadline, cancel, volume: new BigInt64Array(new SharedArrayBuffer(8)) }
   const copyFile = writer(budget)
@@ -115,7 +132,7 @@ function projection(deadline: number, cancel: Int32Array) {
     if (Atomics.load(cancel, 0) || Date.now() >= deadline) throw refused()
   }
   async function tree(source: string, destination: string, type: 'project' | 'packages' | 'python',
-    prepared = false, compare = false) {
+    prepared = false, compare = false, workspace?: Workspace) {
     if (
       !fs.lstatSync(source).isDirectory() ||
       fs.realpathSync.native(source) !== source ||
@@ -123,7 +140,7 @@ function projection(deadline: number, cancel: Int32Array) {
     )
       throw refused()
     const transfer = compare ? writer(budget, true) : copyFile
-    const links: { target: string; dest: string }[] = []
+    const links: { base: string; target: string; dest: string }[] = []
     const pairs: Pair[] = []
     let queued = 0
     function schedule(src: string, dst: string) {
@@ -156,12 +173,22 @@ function projection(deadline: number, cancel: Int32Array) {
           to = path.join(dst, name)
         if (child.isSymbolicLink()) {
           if (type !== 'packages') throw refused()
+          const raw = fs.readlinkSync(from)
+          const physical = path.resolve(path.dirname(from), raw)
+          if (!inside(source, physical)) {
+            if (!workspace || compare) throw refused()
+            const target = localPackage(source, from, raw, physical, workspace)
+            if (fs.realpathSync.native(from) !== physical || !fs.lstatSync(physical).isDirectory()) throw refused()
+            count()
+            links.push({ base: workspace.work, target, dest: to })
+            continue
+          }
           const target = fs.realpathSync.native(from)
           if (!inside(source, target)) throw refused()
           if (fs.lstatSync(target).isFile()) schedule(target, to)
           else {
             count()
-            links.push({ target: path.join(destination, path.relative(source, target)), dest: to })
+            links.push({ base: destination, target: path.join(destination, path.relative(source, target)), dest: to })
           }
         } else if (child.isDirectory()) visit(from, to, depth + 1)
         else if (type !== 'python' || /\.(?:py|dll|pyd|pem|txt|dat)$/i.test(name)) schedule(from, to)
@@ -170,10 +197,10 @@ function projection(deadline: number, cancel: Int32Array) {
     }
     visit(source, destination, 0)
     if (pairs.length) await flush(pairs, compare, transfer)
-    for (const { target, dest } of links) {
+    for (const { base, target, dest } of links) {
       if (
         Atomics.load(cancel, 0) || Date.now() >= deadline ||
-        !inside(destination, target) ||
+        !inside(base, target) ||
         fs.realpathSync.native(target) !== target ||
         !fs.lstatSync(target).isDirectory()
       )
@@ -193,6 +220,7 @@ type Plan = {
   image?: string
   root?: string
   packages?: string
+  workspaces?: Map<string, string>
   snapshot?: string
   compare?: boolean
   node: boolean
@@ -228,7 +256,7 @@ async function stage(plan: Plan) {
     return
   }
   if (snapshot) {
-    if (!node || !root || !packages || inside(root, snapshot) || inside(packages, snapshot) ||
+    if (!node || !root || !packages || plan.workspaces || inside(root, snapshot) || inside(packages, snapshot) ||
         !fs.lstatSync(snapshot).isDirectory() || fs.realpathSync.native(snapshot) !== snapshot) throw refused()
     const children = fs.readdirSync(snapshot)
     if (children.length !== (compare ? 2 : 1) || !children.includes(path.basename(dir)) ||
@@ -236,7 +264,8 @@ async function stage(plan: Plan) {
   } else if (compare) throw refused()
   if (root) await tree(root, work, 'project', !!snapshot)
   else fs.mkdirSync(work)
-  if (packages) await tree(packages, deps, 'packages', false, compare)
+  const workspace = node && root && plan.workspaces ? { work, names: plan.workspaces } : undefined
+  if (packages) await tree(packages, deps, 'packages', false, compare, workspace)
 }
 
 const input: Batch | Plan = workerData

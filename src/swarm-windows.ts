@@ -271,12 +271,15 @@ export function reviewDependencies(deps: NodeDependencies) {
   }
   reviews.set(grant, (root) => {
     if (closed || (candidate && root !== candidate) || grant.dir !== deps.dir) throw refused()
+    candidate ??= root
+    // pnpm workspace aliases refer to this invocation's private sources.
+    // Their targets disappear on cleanup, so never retain these projections.
+    if (grant.workspaces) return
     if (active) return // Concurrent checks still get entirely separate projections.
     const compare = !!copy
     if (!copy) {
       copy = privateTree('deps')
       cleanup.add(copy.close)
-      candidate = root
     }
     active = true
     return {
@@ -290,6 +293,27 @@ export function reviewDependencies(deps: NodeDependencies) {
   })
   return { grant, close }
 }
+
+// A preserved pnpm alias otherwise resolves "../sibling" relative to
+// node_modules. Only normalize file URLs that actually land in the staged
+// work tree. No host paths, package strings or task inputs in the preload.
+const localModules = 'data:text/javascript,' + encodeURIComponent(`
+import { registerHooks } from 'node:module'
+import { realpathSync } from 'node:fs'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { resolve, sep } from 'node:path'
+const root = pathToFileURL(process.cwd() + sep).href
+const modules = pathToFileURL(resolve('..','node_modules') + sep).href
+registerHooks({resolve(specifier, context, next) {
+  const result = next(specifier, context)
+  if (!result.url.startsWith(modules)) return result
+  const url = new URL(result.url)
+  const actual = pathToFileURL(realpathSync.native(fileURLToPath(url)))
+  if (!actual.href.startsWith(root)) return result
+  url.pathname = actual.pathname
+  return { ...result, url: url.href }
+}})
+`)
 
 export async function windowsBox(
   runtime: string,
@@ -326,6 +350,7 @@ export async function windowsBox(
     const deps = path.join(snapshot ?? dir, 'node_modules')
     await stage({
       dir, root, runtime, image: image.dir, packages, deadline, node, snapshot, compare: lease?.compare,
+      workspaces: node && root ? grant?.workspaces : undefined,
     }, signal)
     lease?.image.verify()
     const args = command.slice(1).map((arg) => {
@@ -337,8 +362,10 @@ export async function windowsBox(
     })
     // LPAC cannot stat the drive root. Never grant access to host ancestors
     // for module resolution. Guest paths are canonicalized by the worker.
-    if (node) args.unshift('--preserve-symlinks', '--preserve-symlinks-main')
-    else {
+    if (node) {
+      if (root && grant?.workspaces) args.unshift('--import', localModules)
+      args.unshift('--preserve-symlinks', '--preserve-symlinks-main')
+    } else {
       // ._pth pins the Python installation to this trusted copy. Only the
       // ordinary module runner and self-test stdin import the current tree.
       if (!args.includes('-I')) {
