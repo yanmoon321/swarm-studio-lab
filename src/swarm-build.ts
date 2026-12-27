@@ -58,6 +58,7 @@ export function development(
   generated = false,
   projection?: Parameters<typeof isolate>[4],
   hostTools = false,
+  previous?: string,
 ) {
   if (!c.roles.build || c.roles.build.readOnly) throw Error('项目没有可写的 build 角色')
   const planned = taskBaselines(r)
@@ -138,6 +139,7 @@ export function development(
         if (auto || generated) job.swarmPartition = true
       }
       before = capture(r, publication, 'before')
+      if (previous && previous !== before.full) throw Error('上次交付后现场已变更，请重新规划')
       for (const { name, job } of approved) {
         put(r, job)
         writers.set(name, job)

@@ -187,6 +187,17 @@ function project(r: Repo, grant: Grant | undefined, phase: Phase, raw: string, n
 export function snapshot(r: Repo) {
   return capture(r).full
 }
+
+// The isolated Git view can differ from the caller's global excludes. Bind
+// every reported path to the very listing used to compute the receipt hash.
+export function unstagedSnapshot(r: Repo, expected: Set<string>) {
+  const index = git(r.root, ...staged())
+  if (index) return
+  const names = git(r.root, ...changed)
+  const seen = new Set(names.split('\0').filter(Boolean))
+  if (seen.size !== expected.size || [...seen].some(n => !expected.has(n))) return
+  return project(r, undefined, 'review', index, names).full
+}
 export function classify(stderr: string) {
   const line =
     stderr
