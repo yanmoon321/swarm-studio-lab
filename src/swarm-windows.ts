@@ -4,6 +4,7 @@ import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
 import { swarmBinary } from './workspace.js'
+import type { NodeDependencies } from './swarm-deps.js'
 
 const refused = () => Error('无法建立独立的 Windows 只读沙箱')
 const system = () => process.env.SystemRoot ?? 'C:\\Windows'
@@ -92,12 +93,31 @@ export function runtimeOf(name: string) {
   return undefined
 }
 
-function privateTree(kind: 'image' | 'init' = 'init') {
+function pinDirectory(dir: string) {
+  const created = fs.lstatSync(dir, { bigint: true })
+  if (!created.isDirectory() || fs.realpathSync.native(dir) !== dir) throw refused()
+  return () => {
+    const now = fs.lstatSync(dir, { bigint: true })
+    if (created.dev !== now.dev || created.ino !== now.ino || !now.isDirectory() ||
+        fs.realpathSync.native(dir) !== dir) throw refused()
+  }
+}
+
+function privateTree(kind: 'image' | 'init' | 'deps' = 'init', review?: string) {
   const base = fs.realpathSync.native(os.tmpdir())
   if (!/^[a-z]:\\/i.test(base)) throw refused()
   const parent = fs.mkdtempSync(path.join(base, 'swarm-box-'))
   const entry = fs.lstatSync(parent, { bigint: true })
+  let clearWork: (() => void) | undefined
   function close() {
+    try {
+      clearWork?.()
+      clearWork = undefined
+    } finally {
+      clearParent()
+    }
+  }
+  function clearParent() {
     const st = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false })
     if (!st) return
     if (
@@ -111,7 +131,8 @@ function privateTree(kind: 'image' | 'init' = 'init') {
     fs.rmSync(parent, { recursive: true, force: true })
   }
   try {
-    const name = execFileSync(swarmBinary, ['sandbox-windows', kind, parent], {
+    const args = ['sandbox-windows', kind, parent, ...(review ? [review] : [])]
+    const name = execFileSync(swarmBinary, args, {
       cwd: system(),
       env: launcherEnv(),
       encoding: 'utf8',
@@ -121,8 +142,15 @@ function privateTree(kind: 'image' | 'init' = 'init') {
     }).trim()
     if (!/^[a-f0-9]{32}$/.test(name)) throw refused()
     const dir = path.join(parent, name)
-    if (fs.realpathSync.native(dir) !== dir || !fs.lstatSync(dir).isDirectory()) throw refused()
-    return { dir, close }
+    if (review) {
+      const work = path.join(review, name)
+      const verify = pinDirectory(work)
+      clearWork = () => {
+        verify()
+        fs.rmSync(work, { recursive: true, force: true })
+      }
+    }
+    return { dir, close, verify: pinDirectory(dir) }
   } catch (err) {
     close()
     throw err
@@ -155,7 +183,7 @@ function stage(data: object, signal: AbortSignal) {
 }
 
 // A single host process shares only immutable copies of trusted runtimes.
-// Every call receives a new AppContainer SID, work tree, deps and scratch.
+// Every call receives a new AppContainer SID, work tree and scratch.
 // No guest code can install a package in the shared Python search path.
 type Image = ReturnType<typeof privateTree>
 const images = new Map<string, Promise<Image>>()
@@ -188,7 +216,7 @@ export async function closeWindowsImages() {
     pending.map(async (flight) => {
       const image = await flight.catch(() => undefined)
       if (!image) return
-      await remove(image.close)
+      await retryIO(image.close)
       cleanup.delete(image.close)
     }),
   )
@@ -211,10 +239,10 @@ if (process.platform === 'win32') {
   })
 }
 
-async function remove(close: () => void) {
+async function retryIO(action: () => void) {
   for (let attempt = 0; ; attempt++) {
     try {
-      close()
+      action()
       return
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code
@@ -224,6 +252,45 @@ async function remove(close: () => void) {
   }
 }
 
+// A review can lend one isolated, read-only copy to sequential Node checks.
+// The key is an object created by the host, never a path or a project digest.
+type Lease = { image: Image; compare: boolean; release(failed: boolean): Promise<void> }
+const reviews = new WeakMap<NodeDependencies, (root: string) => Lease | undefined>()
+export function reviewDependencies(deps: NodeDependencies) {
+  const grant = Object.freeze({ ...deps })
+  let copy: Image | undefined
+  let candidate: string | undefined
+  let active = false, closed = false
+  async function close() {
+    closed = true
+    if (copy && !active) {
+      await retryIO(copy.close)
+      cleanup.delete(copy.close)
+      copy = undefined
+    }
+  }
+  reviews.set(grant, (root) => {
+    if (closed || (candidate && root !== candidate) || grant.dir !== deps.dir) throw refused()
+    if (active) return // Concurrent checks still get entirely separate projections.
+    const compare = !!copy
+    if (!copy) {
+      copy = privateTree('deps')
+      cleanup.add(copy.close)
+      candidate = root
+    }
+    active = true
+    return {
+      image: copy,
+      compare,
+      async release(failed) {
+        active = false
+        if (closed || failed) await close()
+      },
+    }
+  })
+  return { grant, close }
+}
+
 export async function windowsBox(
   runtime: string,
   root: string | undefined,
@@ -231,21 +298,41 @@ export async function windowsBox(
   command: string[],
   deadline: number,
   signal: AbortSignal,
+  grant?: NodeDependencies,
 ) {
+  if (grant && packages !== grant.dir) throw refused()
   const node = command[0] === 'node'
   const image = await runtimeImage(runtime, node)
   signal.throwIfAborted()
   if (Date.now() >= deadline) throw refused()
-  const { dir, close } = privateTree()
+  const lease = node && root && grant ? reviews.get(grant)?.(root) : undefined
+  const snapshot = lease?.image.dir
+  let box: Image | undefined
+  async function dispose(failed: boolean) {
+    try {
+      if (box) await retryIO(box.close)
+    } catch (error) {
+      failed = true
+      throw error
+    } finally {
+      await lease?.release(failed)
+    }
+  }
   try {
-    const work = path.join(dir, 'work'),
-      deps = path.join(dir, 'node_modules')
-    await stage({ dir, root, runtime, image: image.dir, packages, deadline, node }, signal)
+    lease?.image.verify()
+    box = privateTree('init', snapshot)
+    const { dir } = box
+    const work = snapshot ? path.join(snapshot, path.basename(dir)) : path.join(dir, 'work')
+    const deps = path.join(snapshot ?? dir, 'node_modules')
+    await stage({
+      dir, root, runtime, image: image.dir, packages, deadline, node, snapshot, compare: lease?.compare,
+    }, signal)
+    lease?.image.verify()
     const args = command.slice(1).map((arg) => {
       if (arg === '--allow-fs-read=/work') return '--allow-fs-read=' + work
       if (packages && arg === '--allow-fs-read=/node_modules') return '--allow-fs-read=' + deps
       if (packages && ['/node_modules/typescript/bin/tsc', '/node_modules/vitest/vitest.mjs'].includes(arg))
-        return path.join(dir, arg.slice(1))
+        return path.join(snapshot ?? dir, arg.slice(1))
       return arg
     })
     // LPAC cannot stat the drive root. Never grant access to host ancestors
@@ -286,12 +373,13 @@ export async function windowsBox(
       swarmBinary,
       [
         'sandbox-windows',
-        'run',
+        lease ? 'run-deps' : 'run',
         dir,
         image.dir,
         String(process.pid),
         String(left),
         node ? 'node' : 'python',
+        ...(snapshot ? [snapshot] : []),
         ...args,
       ],
       {
@@ -321,9 +409,10 @@ export async function windowsBox(
       if (emergency) clearTimeout(emergency)
     })
     if (signal.aborted) cancel()
-    return { child, close: () => remove(close) }
+    let closing: Promise<void> | undefined
+    return { child, close: () => closing ??= dispose(signal.aborted || child.exitCode === null) }
   } catch (err) {
-    await remove(close)
+    await dispose(true)
     throw err
   }
 }

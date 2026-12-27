@@ -381,9 +381,10 @@ async function resolveLaunch(
   command: string[],
   deadline: number,
   signal: AbortSignal,
-  packages?: string,
+  dependencies?: NodeDependencies,
   image?: Snapshot,
 ): Promise<Launch> {
+  const packages = dependencies?.dir
   const choices: Backend[] = image ? ['bwrap'] : candidates(process.platform)
   for (const backend of choices) {
     signal.throwIfAborted()
@@ -403,7 +404,7 @@ async function resolveLaunch(
       }
       // No fallback after presenting an untrusted project to any backend.
       signal.throwIfAborted()
-      return { backend, ...(await windowsBox(runtime, root, packages, command, deadline, signal)) }
+      return { backend, ...(await windowsBox(runtime, root, packages, command, deadline, signal, dependencies)) }
     }
     if (backend === 'bwrap') {
       const windows = process.platform === 'win32'
@@ -571,7 +572,7 @@ async function execute(
   const start = performance.now(),
     deadline = Date.now() + timeoutMs
   dependencies?.check(root)
-  const launch = await resolveLaunch(root, command, deadline, signal, dependencies?.dir, image)
+  const launch = await resolveLaunch(root, command, deadline, signal, dependencies, image)
   const result = await collect(launch, input, signal, limit, start, image?.data)
   signal.throwIfAborted()
   dependencies?.check(root)

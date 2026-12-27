@@ -5,6 +5,7 @@ import { prepareChecks } from './swarm-checks.js'
 import { checkSandboxPlan, closeSandbox, draftChecks, supportsDraftChecks, prewarmSandbox, scheduledDraft, sandboxChecks, sandboxPolicy, sandboxVersion, sandboxProfile } from './swarm-sandbox.js'
 import { authorProjection } from './swarm-projection.js'
 import { probeModule, nativeProbe } from './swarm-native-probe.js'
+import { reviewDependencies } from './swarm-windows.js'
 import { nodeDependencies } from './swarm-deps.js'
 import { isolatedServer } from './swarm-isolated.js'
 import { acpCommand } from './models.js'
@@ -456,6 +457,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   process.once('SIGTERM', cancel)
   socket.on('error', stop)
   type TurnScope = {
+    packages?: ReturnType<typeof reviewDependencies>
     access?: ReturnType<typeof live.open>
     proof?: ReturnType<typeof live.openProof>
     probe?: ReturnType<typeof prepareProbe>
@@ -482,7 +484,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       }
       finally {
         if (releaseReview?.id === call.id) releaseReview = undefined
-        try { scope.probe?.close() } finally { scope.gate?.close() }
+        try {
+          try { scope.probe?.close() } finally { scope.gate?.close() }
+        } finally { await scope.packages?.close() }
       }
     }
   }
@@ -543,6 +547,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     const output = path.join(dir, call.id + '.json')
     let prompt = job ? builds!.prompt(job) + '\n' + call.prompt : call.prompt
     const review = call.name === 'verifier' && (writing || !!recoveryRoot || !!rules.length)
+    if (review && sandboxed && dependencies && process.platform === 'win32')
+      scope.packages = reviewDependencies(dependencies)
+    const verifiedDeps = scope.packages?.grant ?? dependencies
     const deep = review && rules.length > 0
     const inventory = restricted && review && builds ? reviewInventory(!!reviewFrameBytes) : undefined
     const batchReview = acp && windowed && inventory ? inventory.pending : undefined
@@ -582,7 +589,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
           diagnostics.push(detail)
           work({kind:'error',detail})
         }
-      }, Math.min(timeout,55)*1000, cancelled.signal, dependencies, v.probe, {entries:adapters?.entries,publicInputs:contracts?.examples}) : undefined
+      }, Math.min(timeout,55)*1000, cancelled.signal, verifiedDeps, v.probe, {entries:adapters?.entries,publicInputs:contracts?.examples}) : undefined
     let submit = native && (async (json:string, signal:AbortSignal) => {
       if (instrumented && !scope.gate?.admitted()) throw Error('须先读取合并候选')
       work({kind:'test',detail:'独立样本 · 只读无网沙箱启动'})
@@ -707,7 +714,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       if (contracts) {
         context!.check(root)
         work({kind:'test',detail:'公开接口 · 合并后核对'})
-        const result = await contracts.check(root,cancelled.signal,Math.min(timeout,55)*1000,dependencies)
+        const result = await contracts.check(root,cancelled.signal,Math.min(timeout,55)*1000,verifiedDeps)
         if (!result.passed) {
           work({kind:'error',detail:'公开接口未通过 · 样本 ' + (result.index ?? '未知')})
           throw Error('合并候选未通过公开接口核对')
@@ -731,7 +738,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
             ledger?.check(name,code,ms)
             proofLog.check(name, code === 0)
             work({ kind: code ? 'error' : 'result', detail: 'L1 · ' + name + ' · 退出码 ' + code + ' · ' + ms + ' ms' })
-          }, dependencies))
+          }, verifiedDeps))
       } else if (proofLog.required.length) {
         const checks = scope.checks = prepareChecks(dir, root, proofLog.required, !codex, (command, ok) => {
           proofLog.check(command, ok)
@@ -1204,6 +1211,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
       scope.candidate?.assertDelivered()
       scope.candidate?.close()
       native?.assertIdle()
+      await scope.packages?.close()
       const agy = !restricted && route.provider === 'agy'
       let agyContinuation
       if (agy && (meter || session)) {

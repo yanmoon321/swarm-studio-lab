@@ -116,15 +116,19 @@ fn create(path: &Path, owner: &str, write: bool) -> Result<()> {
         r
     }
 }
-fn prepare(parent: &Path, image: bool) -> Result<()> {
+fn prepare(parent: &Path, kind: &str, review: Option<&Path>) -> Result<()> {
     dir(parent)?;
     if parent.read_dir()?.next().is_some() {
         return Err(invalid());
     }
     let id = Uuid::new_v4();
     let root = parent.join(id.simple().to_string());
-    if image {
-        let scope = Sids::image(id)?;
+    if kind != "init" {
+        let scope = match kind {
+            "image" => Sids::image(id)?,
+            "deps" => Sids::dependencies(id)?,
+            _ => return Err(invalid()),
+        };
         let reader = sddl(unsafe { *scope.0 })?;
         create(&root, &reader, false)?;
         println!("{}", id.simple());
@@ -138,6 +142,12 @@ fn prepare(parent: &Path, image: bool) -> Result<()> {
             .join(format!("swarm.studio.{}", id.simple()))
             .join("AC/Temp"),
     )?;
+    if let Some(folder) = review {
+        dir(folder)?;
+        // Protected DACL: this invocation's source does not inherit the
+        // sibling node_modules grant, even during creation or cleanup.
+        create(&folder.join(id.simple().to_string()), &owner, false)?;
+    }
     println!("{}", id.simple());
     Ok(())
 }
@@ -276,6 +286,11 @@ impl Sids {
     fn image(id: Uuid) -> Result<Self> {
         Self::derive(&format!("SwarmStudioImage.{}", id.simple()))
     }
+    // Separate from the runtime grant. Only one review's explicitly
+    // authorized Node commands can read this disposable projection.
+    fn dependencies(id: Uuid) -> Result<Self> {
+        Self::derive(&format!("SwarmStudioDependencies.{}", id.simple()))
+    }
     fn derive(name: &str) -> Result<Self> {
         unsafe {
             let mut groups = Self(null_mut(), 0);
@@ -300,6 +315,7 @@ fn verify(
     job: HANDLE,
     registry: PSID,
     image: PSID,
+    dependencies: Option<PSID>,
     package: &Package,
 ) -> Result<()> {
     unsafe {
@@ -371,20 +387,22 @@ fn verify(
                 }
             } else if kind == TokenCapabilities {
                 let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
-                if (used as usize) < (offset + 2 * size_of::<SID_AND_ATTRIBUTES>())
-                    || *p.cast::<u32>() != 2
+                let count = if dependencies.is_some() { 3 } else { 2 };
+                if (used as usize) < (offset + count * size_of::<SID_AND_ATTRIBUTES>())
+                    || *p.cast::<u32>() as usize != count
                 {
                     return Err(invalid());
                 }
                 let groups = std::slice::from_raw_parts(
                     p.cast::<u8>().add(offset).cast::<SID_AND_ATTRIBUTES>(),
-                    2,
+                    count,
                 );
-                for expected in [registry, image] {
-                    if !groups
-                        .iter()
-                        .any(|g| !g.Sid.is_null() && EqualSid(expected, g.Sid) != 0)
-                    {
+                for expected in [registry, image].into_iter().chain(dependencies) {
+                    if !groups.iter().any(|g| {
+                        !g.Sid.is_null()
+                            && EqualSid(expected, g.Sid) != 0
+                            && (g.Attributes & SE_GROUP_ENABLED as u32) != 0
+                    }) {
                         return Err(invalid());
                     }
                 }
@@ -493,13 +511,13 @@ impl Drop for Cancellation {
 fn run(
     root: &Path,
     image: &Path,
+    dependencies: Option<&Path>,
     parent: u32,
     timeout: u32,
     runtime: &str,
     args: &[String],
 ) -> Result<i32> {
     dir(root)?;
-    dir(&root.join("work"))?;
     dir(image)?;
     dir(&root.join("temp"))?;
     let id = Uuid::parse_str(
@@ -520,6 +538,27 @@ fn run(
     )
     .map_err(|_| invalid())?;
     let bin = image.join("bin");
+    let (work, deps) = match dependencies {
+        Some(folder) => {
+            if runtime != "node" {
+                return Err(invalid());
+            }
+            dir(folder)?;
+            dir(&folder.join("node_modules"))?;
+            let work = folder.join(id.simple().to_string());
+            if folder.read_dir()?.count() != 2 {
+                return Err(invalid());
+            }
+            let name = folder
+                .file_name()
+                .and_then(OsStr::to_str)
+                .ok_or_else(invalid)?;
+            let grant = Sids::dependencies(Uuid::parse_str(name).map_err(|_| invalid())?)?;
+            (work, Some(grant))
+        }
+        None => (root.join("work"), None),
+    };
+    dir(&work)?;
     dir(&bin)?;
     let exe = bin.join(format!("{runtime}.exe"));
     let info = exe.symlink_metadata()?;
@@ -565,10 +604,14 @@ fn run(
         let list = [job.as_raw_handle()];
         let registry = Sids::derive("registryRead")?;
         let image = Sids::image(image_id)?;
-        let mut cap = [*registry.0, *image.0].map(|sid| SID_AND_ATTRIBUTES {
-            Sid: sid,
-            Attributes: SE_GROUP_ENABLED as u32,
-        });
+        let mut cap: Vec<_> = [*registry.0, *image.0]
+            .into_iter()
+            .chain(deps.as_ref().map(|d| *d.0))
+            .map(|sid| SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_ENABLED as u32,
+            })
+            .collect();
         let caps = SECURITY_CAPABILITIES {
             AppContainerSid: package.0,
             Capabilities: cap.as_mut_ptr(),
@@ -604,7 +647,7 @@ fn run(
                 | EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT,
             env.as_ptr().cast(),
-            wide(root.join("work")).as_ptr(),
+            wide(work).as_ptr(),
             &si.StartupInfo,
             &mut child,
         ))?;
@@ -616,6 +659,7 @@ fn run(
             job.as_raw_handle(),
             *registry.0,
             *image.0,
+            deps.as_ref().map(|d| *d.0),
             &package,
         )?;
         if WaitForSingleObject(cancel.0, 0) != WAIT_TIMEOUT
@@ -661,18 +705,32 @@ fn run(
 pub fn launch() -> Result<i32> {
     let a: Vec<_> = env::args().skip(2).collect();
     match &a[..] {
-        [op, parent] if op == "init" || op == "image" => {
-            prepare(&PathBuf::from(parent), op == "image")?;
+        [op, parent] if matches!(op.as_str(), "init" | "image" | "deps") => {
+            prepare(&PathBuf::from(parent), op, None)?;
             Ok(0)
         }
-        [op, root, image, parent, timeout, runtime, args @ ..] if op == "run" => run(
-            &PathBuf::from(root),
-            &PathBuf::from(image),
-            parent.parse().map_err(|_| invalid())?,
-            timeout.parse().map_err(|_| invalid())?,
-            runtime,
-            args,
-        ),
+        [op, parent, folder] if op == "init" => {
+            prepare(Path::new(parent), op, Some(Path::new(folder)))?;
+            Ok(0)
+        }
+        [op, root, image, parent, timeout, runtime, args @ ..]
+            if op == "run" || op == "run-deps" =>
+        {
+            let (deps, args) = match (op.as_str(), args) {
+                ("run", _) => (None, args),
+                ("run-deps", [folder, rest @ ..]) => (Some(Path::new(folder)), rest),
+                _ => return Err(invalid()),
+            };
+            run(
+                Path::new(root),
+                Path::new(image),
+                deps,
+                parent.parse().map_err(|_| invalid())?,
+                timeout.parse().map_err(|_| invalid())?,
+                runtime,
+                args,
+            )
+        }
         _ => Err(invalid()),
     }
 }
