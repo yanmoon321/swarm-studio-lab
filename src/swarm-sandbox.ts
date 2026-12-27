@@ -1,6 +1,7 @@
 import { windowsBox, runtimeOf, closeWindowsImages, posixPnpm } from './swarm-windows.js'
 import { boundaryProbe, executorBox, seatbelt, type Box } from './swarm-kernel.js'
 import { spawn } from 'node:child_process'
+import { stripVTControlCharacters } from 'node:util'
 import fs from 'node:fs'
 import path from 'node:path'
 import { file, hash, save, templates } from './workspace.js'
@@ -621,10 +622,16 @@ export async function sandboxChecks(
     if (!image) record(command, result.code, result.ms)
     // Never put project output into a public work event. Diagnostics are
     // untrusted data for the independent reviewer, bounded per group.
-    const failure = result.code
-      ? safeMessage((result.stdout + '\n' + result.stderr).slice(-Math.floor(4096 / commands.length)))
-      : undefined
-    if (failure) diagnose?.(command, failure)
+    const budget = Math.floor(4096 / commands.length)
+    const output = result.code ? result.stdout + '\n' + result.stderr : ''
+    const failure = output ? safeMessage(output.slice(-budget)) : undefined
+    if (failure && diagnose) {
+      // Colour escapes can displace the first frame from the small draft
+      // window. Keep the reviewer's evidence and the draft budget unchanged.
+      diagnose(command, command === 'vitest run'
+        ? safeMessage(stripVTControlCharacters(output)).slice(-budget)
+        : failure)
+    }
     return {
       command,
       backend: result.backend,
@@ -675,6 +682,26 @@ function comparisonHint(detail:string) {
   return undefined
 }
 
+// Untrusted public runner output. Only fixed labels and exact, assigned
+// source locations can appear in an author's private tool result.
+function vitestHints(detail: string, owns: readonly string[]) {
+  const labels = new Set<string>(), frames = new Set<string>()
+  for (const text of detail.split(/\r?\n/)) {
+    const line = text.trim()
+    const type = /^(AssertionError|TypeError|RangeError|ReferenceError|SyntaxError):/.exec(line)
+    const code = /^(?:Error \[([A-Z_]+)\]:|code: '([A-Z_]+)',?$)/.exec(line)
+    const id = code?.[1] ?? code?.[2]
+    if (type) labels.add(type[1])
+    if (id && ['ERR_MODULE_NOT_FOUND', 'MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED',
+      'ERR_REQUIRE_ESM', 'ERR_UNKNOWN_FILE_EXTENSION'].includes(id)) labels.add(id)
+    const frame = /^❯ (.+):([1-9]\d{0,6}):([1-9]\d{0,6})$/.exec(line)
+    if (!frame) continue
+    const file = owns.includes(frame[1]) ? frame[1] : frame[1].replace(/^[\w.$]+ /, '')
+    if (owns.includes(file)) frames.add(file + ':' + frame[2] + ':' + frame[3])
+  }
+  return [...[...labels].slice(0, 2), ...[...frames].slice(0, 6)]
+}
+
 // Writer feedback has no route to the independent verifier's evidence log.
 // Even a passing draft is always rerun on the merged, reviewed candidate.
 export function supportsDraftChecks(commands: readonly string[], withDependencies: boolean) {
@@ -707,6 +734,7 @@ export function draftChecks(
     const start = fingerprint()
     const list = new Map<string, number>()
     const diagnostics: string[] = []
+    let vitest: string[] = []
     work({ kind: 'test', detail: '作者写后检查 · 只读无网沙箱' })
     await sandboxChecks(
       root,
@@ -722,8 +750,7 @@ export function draftChecks(
       },
       dependencies,
       (name, detail) => {
-        // Only fixed labels cross into the writer's context. Never forward
-        // test paths, arbitrary error messages, values or traceback source.
+        // Never forward test paths, arbitrary messages, values or source.
         if (standard) {
           // sandboxChecks already bounded and redacted this output for
           // the verifier. Do not put it on the board or in tool results.
@@ -740,14 +767,17 @@ export function draftChecks(
           for (const type of types) if (detail.includes(type+':')) diagnostics.push(type)
           return
         }
-        // Do not relay project logs. Permit only bounded numeric type-check
-        // diagnostics with exact path membership in the writer's scope.
-        if (name === 'vitest run') return
+        if (name === 'vitest run') {
+          vitest = vitestHints(detail, owns)
+          return
+        }
+        // Only numeric type-check diagnostics in the writer's scope.
         for (const m of detail.matchAll(/^([^\r\n(]+)\((\d{1,8}),(\d{1,8})\): error (TS\d{1,7})\b/gm))
           if (owns.includes(m[1]) && diagnostics.length < 16) diagnostics.push(m[0])
       },
     )
     if (start && commands.every((name) => list.get(name) === 0) && fingerprint() === start) checked = start
+    if (vitest.length) diagnostics.push(...vitest.slice(0, 16 - diagnostics.length))
     return { exits: Object.fromEntries(list), diagnostics }
   }
   return {
