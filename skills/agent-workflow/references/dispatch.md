@@ -16,11 +16,21 @@ agent-workflow assess <会话编号> direct "更新确认按钮" "同步按钮�
 
 用户明确要求主会话实现、流程指定身份或没有可用平台时说明真实原因。工作扩大应派发剩余部分，不因方便、耦合或派发失败擅自接管。禁止虚构依据、改运行记录、换工具或用 Shell 绕过。
 
+### Claude Code 主会话
+
+由 Claude 承担的分工直接用原生 Agent 工具，沿用当前会话的登录、权限和进度显示。`delegate`、`swarm`、`run` 会拒绝在 Claude Code 会话里再启动 claude CLI。
+
+- 调研派 Explore，无需任务书。
+- 实现先按 `agent-workflow template TASK` 写任务书，再派 general-purpose，提示词单列“任务书：docs/workflow/tasks/名称.md”。文件不重叠的任务在同一条消息并行派发。
+- 验收另派 Explore，单列“角色：review”和同一任务书。实现者不验收自己的改动。主会话核对证据，按失败项让原子代理返工。
+
+角色配置或用户指定了其他平台时，才按下节用 `delegate --platform <平台名> --host claude`。规划和验收默认跟随该平台，原生子代理的进度不显示在 Swarm 面板。
+
 ### 主会话自动委派
 
 各平台的主会话需要子代理时，优先自行执行 `agent-workflow delegate "完整目标、上下文、授权边界、验收要求" --host <主会话所在平台>`。只读保持默认，用户已授权开发则加 `--write`。按用户指定的模型和档位传 `--model ID --effort 档位`。禁止让用户写任务书、列路径或运行命令。目标中保留用户限制，不传凭据。
 
-`--host` 标识发起协作的助手。例如 Claude Code 传 `--host claude`，Antigravity 传 `--host agy`。规划和只读调查用 research，开发用 build，复验用 review。工作成员按相应角色的 swarmPlatforms 列表轮换，未设置时沿用角色平台。保留用户指定的宿主、平台和授权边界，不因探测到某个 CLI 就把任务发给它。
+`--host` 标识发起协作的助手。例如 Codex 传 `--host codex`，Antigravity 传 `--host agy`。规划和只读调查用 research，开发用 build，复验用 review。工作成员按相应角色的 swarmPlatforms 列表轮换，未设置时沿用角色平台。保留用户指定的宿主、平台和授权边界，不因探测到某个 CLI 就把任务发给它。
 
 用户临时指定多个平台合作时，在同一次委派中传 `--platform claude --platform codex`。若指定由 Gemini 验收，附加 `--platform verifier=gemini`。混合时 `--model` 和 `--effort` 只发给主执行平台，其他平台按对应角色配置或 CLI 默认值运行。需要跨平台关联审查的任务仍按项目要求收尾。
 

@@ -263,6 +263,8 @@ export function normalizeProject(r: Repo, input: Dict, legacy = false) {
 }
 export function readProject(r: Repo): Config {
   const yaml = hasYaml(r)
+  if (!yaml && !fs.existsSync(projectJson(r.root)))
+    throw Error('当前项目尚未接入，请先在项目目录运行 agent-workflow init --host <当前平台>')
   const config = normalizeProject(r, data(yaml ? projectYaml(r.root) : projectJson(r.root)), !yaml)
   if (yaml) checkYaml(config)
   config.defaults.timeoutMinutes ??= null

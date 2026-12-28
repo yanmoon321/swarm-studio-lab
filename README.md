@@ -33,4 +33,27 @@ node ../swarm-studio-lab/scripts/standalone.mjs delegate "梳理项目的启动�
 
 实际任务会使用已登录账号的额度。`delegate` 默认只读。需要修改代码时加 `--write`，验收通过后写回项目，不自动提交。
 
+## 在 Claude Code 里使用
+
+用 `init --host claude` 接入后，直接在会话里提需求。由 Claude 承担的分工使用原生子代理，不会再启动一个 `claude` CLI，进度显示在当前会话而不是本地面板。
+
+需要其他平台协作时加 `--platform`，例如 `delegate "目标" --platform codex --host claude`，规划和验收也会交给该平台。
+
+## 配合 Comet
+
+已内置 [Comet](https://github.com/rpamis/comet)，用 `node ../swarm-studio-lab/scripts/standalone.mjs comet <命令>` 调用。需求在 Comet 中确认后，可把普通 Native Build 交给 Swarm：
+
+```sh
+node ../swarm-studio-lab/scripts/standalone.mjs delegate --write --comet <变更名> --session <会话标识> --host codex
+```
+
+Swarm 只交付候选改动，最终验收和归档仍按 Comet 官方流程进行。
+
+## 测试
+
+```sh
+npm test             # 命令行与路由，不调用模型
+npm run test:swarm   # Rust 调度器
+```
+
 [配置示例](templates/config.yaml) · [MIT 许可证](LICENSE)

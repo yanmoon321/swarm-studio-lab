@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { stripVTControlCharacters } from 'node:util'
 import { platformId } from './host-context.js'
+import { assertExternal, insideClaude } from './native-host.js'
 import { active, jobs } from './jobs.js'
 import { executable, firstDetected, parameters, validName } from './providers.js'
 import { rolePolicy } from './roles.js'
@@ -144,9 +145,15 @@ export function routing(r: Repo, c: Config | undefined, writing: boolean, opts: 
     const list = pool.length ? pool : policy.swarmPlatforms
     // Manual teams list readers before writers. Only the CLI pool spans both roles.
     const position = index + (pool.length && writer ? (opts.worker?.length ?? 0) : 0)
-    const provider =
+    let provider =
       named.get(name) ?? (!control && list?.length ? list[position % list.length] : policy.platform)
+    // Planning and review inherit the host by default. Inside Claude Code
+    // follow the external team instead, but never override an explicit choice.
+    if (control && provider === 'claude' && !named.has(name) && insideClaude(r.host) &&
+        primary && primary !== 'auto' && !c?.roles[name === 'verifier' ? 'review' : 'research']?.platform)
+      provider = primary
     if (!provider || provider === 'auto') throw Error('@' + name + ' 未检测到执行平台')
+    assertExternal(provider, r.host, name)
     const same = provider === policy.platform
     const model = (provider === primary && opts.model) || (same && policy.model) || undefined
     const effort = (provider === primary && opts.effort) || (same && policy.effort) || undefined

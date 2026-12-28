@@ -15,10 +15,13 @@ import { coordinate, coordinationPath } from './authority.js'
 import { repairRule, reportRule, rolePolicy } from './roles.js'
 import { detected } from './providers.js'
 import { cometRule } from './managed-instructions.js'
+import { claudeCometRule, claudeRule } from './native-host.js'
 
 // SessionStart and ensure share this briefing. The skill routes to details on demand.
+const planRule =
+  '主会话按完整目标分工。简单只读直做，小改先 assess，扩围复评。大任务按角色派发，禁止拆小或事后补派。明确共享文件归属，每份文件指定唯一负责人，能并行就同时派发。'
 const rule = [
-  '主会话按完整目标分工。简单只读直做，小改先 assess，扩围复评。大任务按角色派发，禁止拆小或事后补派。明确共享文件归属，每份文件指定唯一负责人，能并行就同时派发。',
+  planRule,
   '仅在 Swarm 不可用或角色配置不兼容时沿用常规派发。原生可写或权限未知时单列“任务书：docs/workflow/tasks/名称.md”，非默认角色另列“角色：角色名”。普通外部写入独占工作树，agent-workflow run build docs/workflow/tasks/feature.md --host <当前平台> --wait，每 20 分钟查看运行检查，复验通过后执行 agent-workflow done 编号。',
   cometRule,
 ].join(' ')
@@ -27,17 +30,23 @@ const delegateRule = '各平台的主会话决定使用子代理时，优先自�
 export const workerRule = '你是执行者，只执行收到的分工，跳过主会话的接手、接入与派发步骤。Swarm 成员按消息板分工，有 swarm_post 和 swarm_read 工具时直接收发，也可按本轮说明用命令收发或在回执 to 点名。禁止递归派发。'
 export function briefing(r: Repo, c: Config, includePending = true) {
   const route = rolePolicy(c, 'build').platform
-  const available = detected(r.state)
+  const claude = r.host === 'claude'
+  const available = detected(r.state).filter((id) => !claude || id !== 'claude')
   const current = includePending ? jobs(r).filter((j) => j.root === r.root && isPending(j)) : []
   const newest = current.sort(byStart).at(-1)
   return [
-    available.length && existsSync(swarmBinary)
-      ? delegateRule.replace('<当前平台>', r.host ?? '<当前平台>') : '',
-    r.host ? rule.replaceAll('<当前平台>', r.host) : rule,
+    ...(claude
+      ? [claudeRule, planRule + ' ' + claudeCometRule]
+      : [
+          available.length && existsSync(swarmBinary)
+            ? delegateRule.replace('<当前平台>', r.host ?? '<当前平台>') : '',
+          r.host ? rule.replaceAll('<当前平台>', r.host) : rule,
+        ]),
     r.host ? 'run、retry、config 带 --host ' + r.host + '，仅临时指定用 --platform。' : '',
     handoffHint(r, c),
     '按需读 agent-workflow 技能。',
-    '可用外部 CLI ' + (available.join(', ') || '未发现') + '。build 执行平台 ' + route + '。',
+    '可用外部 CLI ' + (available.join(', ') || '未发现') + '。build 执行平台 ' + route +
+      (claude && route === 'claude' ? '（原生子代理）' : '') + '。',
     ...['build', 'research'].flatMap((role) => c.roles[role]?.swarmPlatforms
       ? ['Swarm ' + role + ' 成员按顺序使用 ' + c.roles[role].swarmPlatforms!.join('、') + '。'] : []),
     ...(process.platform === 'win32' ? ['Windows 命令可用 agent-workflow.cmd。'] : []),

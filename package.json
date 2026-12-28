@@ -24,7 +24,9 @@
     "build:swarm": "npm run build && node scripts/build-swarm.mjs",
     "prepare": "npm run build",
     "build:studio": "node scripts/build-swarm.mjs && npm run build && npm --prefix web run build",
-    "studio": "node scripts/standalone.mjs studio"
+    "studio": "node scripts/standalone.mjs studio",
+    "test": "npm run build && node --test \"tests/*.test.mjs\"",
+    "test:swarm": "cargo test --locked --manifest-path swarm/Cargo.toml"
   },
   "devDependencies": {
     "@types/node": "22.20.8"

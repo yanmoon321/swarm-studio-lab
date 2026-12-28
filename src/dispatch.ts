@@ -18,6 +18,7 @@ import { command, policyDigest, workerPrompt } from './invocation.js'
 import { acpCommand } from './models.js'
 import { foreground } from './execution.js'
 import { inspectJob } from './monitor.js'
+import { assertExternal, insideClaude } from './native-host.js'
 
 type Plan = { tree: Repo; settings: Config; job: Job; previous?: Job }
 
@@ -78,9 +79,15 @@ export function planJob(
   if (requireReview && (readOnly || !c.roles.review)) throw Error('仅有 review 角色的写入任务可指定关联复查')
   if (provider === 'auto')
     throw Error('未检测到外部执行平台，请主会话核对原生子代理和角色要求，再按项目指引处理')
+  assertExternal(provider, r.host)
+  if (fallback === 'claude' && insideClaude(r.host)) {
+    console.warn('当前就在 Claude Code 会话中，备用平台 claude 不会自动启动，额度用尽时由主会话用原生子代理接手。')
+    fallback = null
+  }
   if (!readOnly && c.preferences.crossReview.includes(role)) {
     const reviewer = rolePolicy(c, 'review').platform
-    if (!c.roles.review || reviewer === provider)
+    // A linked cross-platform review is an external job. Refuse work that could never be completed.
+    if (!c.roles.review || reviewer === provider || (reviewer === 'claude' && insideClaude(r.host)))
       throw Error('项目要求跨平台复查，请先配置可用的 review 平台')
     if (!dry) executable(reviewer, r.state)
   }

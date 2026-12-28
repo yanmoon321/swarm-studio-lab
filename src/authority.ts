@@ -130,8 +130,10 @@ export function coordinate(r: Repo, intent: WriteIntent) {
   const current = goal && state.goals[goal]
   const decision = pending ?? (current && current.revisions.at(-1))
   const ids = paths.map(pathId)
-  const delegate =
-    '大任务由主会话自动派发。各平台已授权的开发任务优先用 agent-workflow delegate "完整目标、边界和验收" --write --host ' +
+  const delegate = r.host === 'claude'
+    ? '大任务由主会话写好任务书，再用原生 Agent 工具派给子代理，提示词单独一行写“任务书：' + records.tasks +
+      '/名称.md”。禁止再启动 claude CLI。遵守角色配置，耦合部分交同一执行者。无需询问用户。'
+    : '大任务由主会话自动派发。各平台已授权的开发任务优先用 agent-workflow delegate "完整目标、边界和验收" --write --host ' +
     (r.host ?? '<当前平台>') +
     ' 启动 Swarm，无需用户写任务书。Swarm 不可用或角色配置不兼容时，原生调用单独一行写“任务书：' +
     records.tasks +

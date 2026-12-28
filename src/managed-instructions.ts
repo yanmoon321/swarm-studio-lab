@@ -10,6 +10,7 @@ const block = [
   begin,
   '主会话按需读 .agents/skills/ 下的技能，Claude 用 .claude/skills/。agent-workflow 管分工、复验与收尾。提炼可复用经验用 reflect，同类错误复发用 correct，审查 AI 指令用 no-prose。Comet 遵循官方技能。',
   '各平台的主会话自行判断是否需要子代理。需要时优先执行 agent-workflow delegate "完整目标、授权边界和验收要求" --host <主会话所在平台> 启动 Swarm，已授权开发加 --write，只读不加。遵循角色和 swarmPlatforms 配置，用户临时指定混合平台时重复传 --platform 平台名。同一目标委派一次，等待验收并核对证据。无需用户准备任务书或调用命令。无需委派时直接处理。执行者只处理自己的分工，禁止递归派发。Swarm 成员按本轮说明使用消息工具或回执 to 协作。',
+  'Claude Code 主会话例外。由 Claude 承担的分工（含 Comet Build）直接用原生 Agent 工具派子代理，禁止再启动 claude CLI，仅对其他平台使用 delegate。',
   cometRule,
   end,
 ].join('\n')
@@ -22,6 +23,7 @@ export const generatedGuide = block + '\n'
 // Freeze legacy output independently of the current session rule. Never replace a user's edited block.
 const generated = new Set([
   hash(block),
+  '97ec1c8f7c8e2ced7aee475a8e20378dac45331bae3d6d1ff10e936e06dffc0e', // before native Claude subagents
   '9678333881dd4386a14916006a5930b56bb8431c51338031e873d32eb8bed220', // Studio before Native Build integration
   '56584ccfddcab777322e5d7261897128a921102cda16da82b75e4e7e982c64a6', // host-neutral briefing
   'e8e599c332082f56b085fb401abd27674016ed574ed78a54103ea1d88158ef5c', // initial Swarm briefing

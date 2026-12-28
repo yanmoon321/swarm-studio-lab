@@ -7,6 +7,11 @@ import { hostArg } from './host-context.js'
 import { hostStatus, launchTools, shells } from './hosts.js'
 import { backlog, reviewSkills, template, handoffPrompt, validate } from './docs.js'
 
+const configured = new Set([
+  'handoff', 'done', 'reject', 'retry', 'close', 'cancel', 'backlog',
+  'doctor', 'worktree', 'run', 'check-task', 'check', 'validate',
+])
+
 export async function hostCommand(action: string, args: string[]) {
   if (action === 'swarm-post' || action === 'swarm-read' || action === 'swarm-assert')
     return (await import('./swarm-mail.js')).memberMail(action, args)
@@ -93,6 +98,8 @@ export async function hostCommand(action: string, args: string[]) {
     return (await import('./job-query.js')).overview(r, args.includes('--json'), args, extra)
   }
   if (action === 'wait') return (await import('./monitor.js')).inspectJob(r, args[0], 'full')
+  // A typo must not be reported as a missing project configuration.
+  if (!configured.has(action)) throw Error('未知命令，请使用 agent-workflow help')
   const { config } = await import('./config.js')
   const c = config(r)
   if (action === 'handoff') {

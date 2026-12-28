@@ -56,14 +56,19 @@ export function git(dir: string, ...args: string[]) {
   })
   return args.includes('-z') ? result : result.trim()
 }
+function locate(cwd: string) {
+  try {
+    return git(cwd, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir')
+  } catch (error) {
+    const { code, stderr } = error as NodeJS.ErrnoException & { stderr?: string }
+    if (code === 'ENOENT') throw Error('未找到 Git，请先安装并确认它在 PATH 中')
+    if (/not a git repository/i.test(stderr ?? ''))
+      throw Error('当前目录不在 Git 项目中，请进入项目目录。新项目先运行 git init')
+    throw error
+  }
+}
 export function repo(cwd = process.cwd()) {
-  const [top, common] = git(
-    cwd,
-    'rev-parse',
-    '--path-format=absolute',
-    '--show-toplevel',
-    '--git-common-dir',
-  ).split(/\r?\n/)
+  const [top, common] = locate(cwd).split(/\r?\n/)
   const root = fs.realpathSync(top),
     shared = fs.realpathSync(common)
   let home = root

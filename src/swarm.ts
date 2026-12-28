@@ -239,6 +239,9 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
   const timeout = Math.min(positive(v.timeout, 86400), (settings?.defaults.timeoutMinutes ?? 1440) * 60)
   if (v.build && !settings) throw Error('使用 --build 前请先接入 agent-workflow')
   const routes = routing(r, settings, writing, v)
+  // Reject an unusable route before saving files or starting the daemon.
+  // A linked Comet change may only need its finished delivery reported.
+  if (!linked) routes.select('', writing, 0)
   const assigned = new Map<string, Route>()
   const workers =
     recovery?.workers.map(({ name, task }) => ({ name, task })) ??
@@ -283,6 +286,7 @@ export async function swarm(args: string[], delegate = false, recovery?: Recover
     : undefined
   const pendingReport = await comet?.resume()
   if (pendingReport) return console.log(JSON.stringify(pendingReport))
+  if (linked) routes.select('', writing, 0)
   // New instructions may change ownership. Never narrow the plan in that case.
   const repair = requested || v.replan ? undefined : comet?.repair
   let plannedMembers: Member[] = repair?.workers ?? []
